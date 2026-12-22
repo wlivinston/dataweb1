@@ -42,6 +42,8 @@ export interface W2BoxRead {
   confidence: 'agreed' | 'single' | 'conflict';
   /** Every value the copies gave, for the conflict message. */
   seen: number[];
+  /** Where the value was printed (the first copy that says it). */
+  at: { x: number; y: number; right: number; height: number; page: number };
 }
 
 export type W2Read =
@@ -55,7 +57,7 @@ export type W2Read =
     }
   | { ok: false; reason: string };
 
-const LABELS: Array<[W2BoxKey, RegExp, string]> = [
+export const LABELS: Array<[W2BoxKey, RegExp, string]> = [
   ['wages', /wages,?\s*tips,?\s*(and\s+)?other\s+comp/, '1'],
   ['federalWithheld', /federal\s+income\s+tax\s+withheld/, '2'],
   ['socialSecurityWages', /social\s+security\s+wages/, '3'],
@@ -172,29 +174,32 @@ export function parseW2(items: TextItem[]): W2Read {
     if (best) owner.set(amount.run, best.label);
   }
 
-  const perBox = new Map<W2BoxKey, number[]>();
+  const perBox = new Map<W2BoxKey, Array<{ value: number; run: Run }>>();
   for (const { run: label, match } of labels) {
     const mine = amounts
       .filter(amount => owner.get(amount.run) === label)
-      .map(amount => ({ value: amount.value, d: distance(label, amount.run)! }))
+      .map(amount => ({ value: amount.value, run: amount.run, d: distance(label, amount.run)! }))
       .sort((a, b) => a.d - b.d);
     if (mine.length === 0) continue;
     const list = perBox.get(match[0]) ?? [];
-    list.push(mine[0].value);
+    list.push({ value: mine[0].value, run: mine[0].run });
     perBox.set(match[0], list);
   }
 
   const boxes: Partial<Record<W2BoxKey, W2BoxRead>> = {};
   const notes: string[] = [];
   for (const [key, , box] of LABELS) {
-    const seen = perBox.get(key);
-    if (!seen || seen.length === 0) {
+    const found = perBox.get(key) ?? [];
+    const seen = found.map(f => f.value);
+    if (seen.length === 0) {
       notes.push(`Box ${box} was not found. Type it in from your W-2.`);
       continue;
     }
     const distinct = new Set(seen);
     const confidence = distinct.size > 1 ? 'conflict' : seen.length > 1 ? 'agreed' : 'single';
-    boxes[key] = { value: mode(seen), confidence, seen };
+    const value = mode(seen);
+    const { x, y, right, height, page } = found.find(f => f.value === value)!.run;
+    boxes[key] = { value, confidence, seen, at: { x, y, right, height, page } };
     if (confidence === 'conflict') {
       notes.push(`Box ${box}: the copies in this PDF disagree (${[...distinct].map(v => v.toLocaleString(undefined, { minimumFractionDigits: 2 })).join(' vs ')}). Check it against your W-2.`);
     }

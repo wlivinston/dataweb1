@@ -7,16 +7,20 @@ import { Label } from '@/components/ui/label'
 import { estimateFederalTax, type TaxInput, type W2 } from '@/lib/tax/federalEstimate'
 import { FEDERAL_YEARS, type FilingStatus } from '@/lib/tax/federalTables'
 import { parseMoney } from '@/lib/money'
-import type { W2Read } from '@/lib/tax/w2Parse'
 import { useAuth } from '@/hooks/useAuth'
 import Form1040Panel from '@/components/Form1040Panel'
 import EarnedIncomeQuestions from '@/components/EarnedIncomeQuestions'
 import { emptyEicAnswers } from '@/lib/tax/earnedIncomeCredit'
 import { deleteSavedW2, listSavedW2s, needsTwoFactor, saveW2, type SavedW2, type SavedW2Values } from '@/lib/taxDocuments'
 
-/** What was read from a PDF into one W-2 card, until the user confirms it. */
+/** What was read from a file into one W-2 card, until the user confirms it. */
 interface PdfFill {
   file: string
+  source: 'PDF' | 'picture'
+  /** Boxes that could not be read: they must be typed, since an empty box counts as $0. */
+  unread: BoxKey[]
+  /** The piece of the picture each box was read from. */
+  snippets: Partial<Record<BoxKey, string>>
   /** Boxes filled from the PDF that the user has not edited since. */
   fromPdf: BoxKey[]
   conflicts: BoxKey[]
@@ -155,7 +159,9 @@ const TaxEstimator: React.FC = () => {
     })
   }
 
-  const unconfirmed = drafts.some(draft => pdfFills[draft.id] && !pdfFills[draft.id].confirmed)
+  const unread = (draft: W2Draft) => BOXES.filter(({ key }) => pdfFills[draft.id]?.unread.includes(key) && draft[key].trim() === '')
+  const notConfirmed = (draft: W2Draft) => Boolean(pdfFills[draft.id]) && (!pdfFills[draft.id].confirmed || unread(draft).length > 0)
+  const unconfirmed = drafts.some(notConfirmed)
 
   const valuesOf = (draft: W2Draft): SavedW2Values | null => {
     const values: Partial<SavedW2Values> = { employer: draft.employer.trim() || null, owner: draft.owner }
@@ -224,7 +230,13 @@ const TaxEstimator: React.FC = () => {
     try {
       // Loaded only when a W-2 is uploaded; runs in this browser.
       const { readW2File } = await import('@/lib/tax/w2Pdf')
-      const result: W2Read = await readW2File(file)
+      const { read: result, from } = await readW2File(file)
+      const source = from === 'picture' ? 'picture' as const : 'PDF' as const
+      const snippets: PdfFill['snippets'] = {}
+      if (result.ok && result.snippets) {
+        const { pictureUrl } = await import('@/lib/tax/w2Ocr')
+        for (const [key, picture] of Object.entries(result.snippets)) snippets[key as BoxKey] = pictureUrl(picture)
+      }
       if (!result.ok) {
         setUploadMessage({ tone: 'error', text: `${file.name}: ${result.reason}` })
         return
@@ -255,6 +267,9 @@ const TaxEstimator: React.FC = () => {
         ...fills,
         [id]: {
           file: file.name,
+          source,
+          unread: BOXES.map(b => b.key).filter(key => !result.boxes[key]),
+          snippets,
           fromPdf: filled,
           conflicts: filled.filter(key => result.boxes[key]!.confidence === 'conflict'),
           notes,
@@ -374,17 +389,18 @@ const TaxEstimator: React.FC = () => {
               <input
                 ref={fileInput}
                 type="file"
-                accept="application/pdf,.pdf"
+                accept="application/pdf,.pdf,image/jpeg,image/png,image/webp"
                 className="hidden"
                 id="w2-pdf-upload"
                 onChange={e => { const file = e.target.files?.[0]; if (file) void onPdf(file) }}
               />
               <Button type="button" variant="outline" onClick={() => fileInput.current?.click()} disabled={reading}>
-                <FileUp className="h-4 w-4 mr-2" /> {reading ? 'Reading…' : 'Upload a W-2 PDF'}
+                <FileUp className="h-4 w-4 mr-2" /> {reading ? 'Reading…' : 'Upload a W-2 (PDF, scan or photo)'}
               </Button>
               <p className="text-xs text-gray-500">
-                The PDF from your employer or payroll provider. It is read here in your browser and not uploaded anywhere. Your Social Security number is not read.
+                It is read here in your browser and not uploaded anywhere, and your Social Security number is not used. A PDF from your payroll provider reads best. For a photo, lay the page flat in good light and fill the picture with it.
               </p>
+              {reading && <p role="status" className="text-sm text-gray-600">A photo or scan can take up to a minute on a phone.</p>}
               {uploadMessage && (
                 <p role={uploadMessage.tone === 'error' ? 'alert' : 'status'} className={`text-sm ${uploadMessage.tone === 'error' ? 'text-red-700' : 'text-green-800'}`}>
                   {uploadMessage.text}
@@ -408,18 +424,20 @@ const TaxEstimator: React.FC = () => {
               <CardContent className="space-y-3">
                 {pdfFills[draft.id] && (
                   <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 space-y-2" data-testid="w2-pdf-fill">
-                    <p>Read from <strong>{pdfFills[draft.id].file}</strong>. Boxes marked &quot;from PDF&quot; must be checked against your W-2.</p>
+                    <p>Read from <strong>{pdfFills[draft.id].file}</strong>. Boxes marked &quot;from {pdfFills[draft.id].source}&quot; must be checked against your W-2.</p>
                     {pdfFills[draft.id].notes.length > 0 && (
                       <ul className="list-disc pl-5 space-y-0.5">{pdfFills[draft.id].notes.map(n => <li key={n}>{n}</li>)}</ul>
                     )}
                     <label className="flex items-center gap-2 font-medium">
                       <input
                         type="checkbox"
-                        checked={pdfFills[draft.id].confirmed}
+                        checked={!notConfirmed(draft)}
+                        disabled={unread(draft).length > 0}
                         onChange={e => setPdfFills(fills => ({ ...fills, [draft.id]: { ...fills[draft.id], confirmed: e.target.checked } }))}
                       />
                       I have checked these boxes against my W-2
                     </label>
+                    {unread(draft).length > 0 && <p>First fill in box {unread(draft).map(b => b.box).join(', ')}. Enter 0 if it is empty on your W-2.</p>}
                   </div>
                 )}
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -444,7 +462,7 @@ const TaxEstimator: React.FC = () => {
                         Box {box}: {label}
                         {pdfFills[draft.id]?.fromPdf.includes(key) && (
                           <span className={`ml-1 rounded px-1 ${pdfFills[draft.id].conflicts.includes(key) ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-900'}`}>
-                            {pdfFills[draft.id].conflicts.includes(key) ? 'copies disagree' : 'from PDF'}
+                            {pdfFills[draft.id].conflicts.includes(key) ? (pdfFills[draft.id].source === 'PDF' ? 'copies disagree' : 'check this') : `from ${pdfFills[draft.id].source}`}
                           </span>
                         )}
                       </Label>
@@ -454,8 +472,11 @@ const TaxEstimator: React.FC = () => {
                         placeholder="0.00"
                         value={draft[key]}
                         onChange={e => update(draft.id, key, e.target.value)}
-                        className={pdfFills[draft.id]?.fromPdf.includes(key) ? (pdfFills[draft.id].conflicts.includes(key) ? 'border-red-400' : 'border-amber-400') : undefined}
+                        className={pdfFills[draft.id]?.fromPdf.includes(key) ? (pdfFills[draft.id].conflicts.includes(key) ? 'border-red-400' : 'border-amber-400') : unread(draft).some(b => b.key === key) ? 'border-red-400' : undefined}
                       />
+                      {pdfFills[draft.id]?.snippets[key] && (
+                        <img src={pdfFills[draft.id].snippets[key]} alt={`Box ${box} in your picture`} className="max-h-14 max-w-full rounded border border-gray-200 bg-white object-contain" />
+                      )}
                     </div>
                   ))}
                 </div>
@@ -469,8 +490,8 @@ const TaxEstimator: React.FC = () => {
                         size="sm"
                         variant="outline"
                         onClick={() => void saveDraft(draft)}
-                        disabled={savingId === draft.id || (pdfFills[draft.id] && !pdfFills[draft.id].confirmed) || BOXES.every(({ key }) => draft[key].trim() === '')}
-                        title={pdfFills[draft.id] && !pdfFills[draft.id].confirmed ? 'Tick that you checked the boxes first' : undefined}
+                        disabled={savingId === draft.id || notConfirmed(draft) || BOXES.every(({ key }) => draft[key].trim() === '')}
+                        title={notConfirmed(draft) ? 'Tick that you checked the boxes first' : undefined}
                       >
                         <Save className="h-4 w-4 mr-1" />
                         {savingId === draft.id ? 'Saving…' : savedAs[draft.id] ? 'Save changes' : 'Save to my account'}
@@ -512,7 +533,7 @@ const TaxEstimator: React.FC = () => {
             <Card className="border-amber-200 bg-amber-50" data-testid="tax-unconfirmed">
               <CardContent className="pt-4 flex gap-2 text-sm text-amber-900">
                 <Info className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-                Check the boxes read from your W-2 PDF and tick &quot;I have checked these boxes against my W-2&quot; to see the estimate.
+                Check the boxes read from your W-2 and tick &quot;I have checked these boxes against my W-2&quot; to see the estimate.
               </CardContent>
             </Card>
           ) : !estimate.ok ? (
