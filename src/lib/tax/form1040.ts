@@ -14,7 +14,7 @@ import { estimateFederalTax, type EstimateDetail, type TaxInput } from './federa
 import { FEDERAL_YEARS } from './federalTables';
 import formFields from './formFields.json';
 
-export type FormId = 'f1040' | 'f1040s1a' | 'f1040s2' | 'f1040s3' | 'f1040s8' | 'f8959';
+export type FormId = 'f1040' | 'f1040s1a' | 'f1040s2' | 'f1040s3' | 'f1040sei' | 'f1040s8' | 'f8959';
 
 export interface PersonDetails {
   firstName: string;
@@ -31,7 +31,17 @@ export interface DependentDetails {
   relationship: string;
   /** Lived with the taxpayer, in the U.S., for more than half the year. */
   livedWithYou: boolean;
+  /** Asked only for the earned income credit (Schedule EIC). */
+  birthYear: string;
+  student: boolean;
+  disabled: boolean;
+  /** Months lived with the taxpayer in the U.S.; "7" when over half the year but under 7. */
+  months: string;
 }
+
+export const emptyDependent = (kind: 'child' | 'other'): DependentDetails => ({
+  kind, firstName: '', lastName: '', ssn: '', relationship: '', livedWithYou: false, birthYear: '', student: false, disabled: false, months: '',
+});
 
 export interface FilingDetails {
   you: PersonDetails;
@@ -50,7 +60,11 @@ export interface FilingDetails {
   /** 2026 on: citizen, national, or authorised to work. */
   workAuthorised: { you: 'yes' | 'no' | ''; spouse: 'yes' | 'no' | '' };
   directDeposit: { routing: string; account: string; type: 'checking' | 'savings' | '' };
-  confirmations: { onlyW2Income: boolean; eicChecked: boolean; spouseNotItemizing: boolean };
+  /** The IRS reduced or denied an earned income credit claimed before. */
+  eicDeniedBefore: 'yes' | 'no' | '';
+  /** Head of household while married: lived apart for the last 6 months (or legally separated). */
+  marriedLivingApart: boolean;
+  confirmations: { onlyW2Income: boolean; spouseNotItemizing: boolean };
 }
 
 export const emptyPerson = (): PersonDetails => ({ firstName: '', lastName: '', ssn: '', occupation: '' });
@@ -58,7 +72,8 @@ export const emptyFilingDetails = (): FilingDetails => ({
   you: emptyPerson(), spouse: emptyPerson(), street: '', apt: '', city: '', state: '', zip: '', phone: '', mainHomeInUs: false,
   dependents: [], qualifyingPersonName: '', digitalAssets: '', workAuthorised: { you: '', spouse: '' },
   directDeposit: { routing: '', account: '', type: '' },
-  confirmations: { onlyW2Income: false, eicChecked: false, spouseNotItemizing: false },
+  eicDeniedBefore: '', marriedLivingApart: false,
+  confirmations: { onlyW2Income: false, spouseNotItemizing: false },
 });
 
 export interface FilledForm {
@@ -96,6 +111,15 @@ export const routingValid = (value: string): boolean => {
 const printable = (text: string) => /^[\x20-\x7E\u00A1-\u00FF]*$/.test(text);
 
 const dashed = (ssn: string) => ssn.replace(/^(\d{3})(\d{2})(\d{4})$/, '$1-$2-$3');
+
+/**
+ * Whether a dependent meets the credit's age test. The "younger than you"
+ * part and the relationship are asked on the page.
+ */
+export const meetsEicAge = (person: DependentDetails, taxYear: number): boolean => {
+  const age = taxYear - Number(person.birthYear);
+  return person.disabled || age < 19 || (person.student && age < 24);
+};
 
 const MAX_DEPENDENTS = 4;
 
@@ -158,20 +182,55 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
     }
   }
   if (!details.confirmations.onlyW2Income) problems.push('Confirm that these W-2s are all your income and that you take the standard deduction.');
-  if (d.mayQualifyForEic && !separate && !details.confirmations.eicChecked) {
-    problems.push('At this income you may be owed the earned income credit. Check first (irs.gov/eitc) and confirm.');
-  }
   if (separate && !details.confirmations.spouseNotItemizing) {
     problems.push('Confirm that your spouse is not itemizing deductions; if they are, you cannot take the standard deduction.');
   }
 
   // --- Situations the forms need more for ------------------------------------
-  if (d.needsPartIIB) {
-    problems.push('With three or more children at this income, Schedule 8812 Part II-B has to be worked, together with the earned income credit. Not supported yet.');
+  if (d.mayQualifyForEic && !separate && d.eicStatus === 'unanswered') {
+    problems.push('At this income you may be owed the earned income credit. Answer its questions above first.');
   }
-  if (d.refundable > 0 && year >= 2026) {
-    problems.push('For 2026 the refundable child tax credit needs the new Schedule 3-A, which the IRS has not published in final form.');
+  if (input.eic?.residentAllYear === 'no') {
+    problems.push('Someone who was not a U.S. citizen or resident all year files Form 1040-NR or a dual-status return, which is not covered here.');
   }
+  if (separate && input.qualifyingChildren >= 3 && d.earnedPart < Math.min(d.childCreditAfterPhaseOut - d.nonrefundable, d.childRefundCap)) {
+    problems.push('With three or more children on a separate return at this income, Schedule 8812 Part II-B depends on the earned income credit, which is not worked out for separate returns.');
+  }
+  if ((d.refundable > 0 || d.eic > 0) && year >= 2026) {
+    problems.push('For 2026 the earned income credit and the refundable child tax credit need the new Schedule 3-A, which the IRS has not published in final form.');
+  }
+  // --- Earned income credit --------------------------------------------------
+  const eicChildren: DependentDetails[] = [];
+  if (d.eic > 0) {
+    if (details.eicDeniedBefore === '') problems.push('Say whether the IRS has ever reduced or denied your earned income credit.');
+    if (details.eicDeniedBefore === 'yes') problems.push('After the IRS reduced or denied the earned income credit, claiming it again usually needs Form 8862, which is not produced here.');
+    if (status === 'head_of_household' && details.marriedLivingApart && d.eicChildren === 0) {
+      problems.push('If you are married and not filing jointly, the earned income credit needs a qualifying child. Change your answers to its questions.');
+    }
+    if (!details.mainHomeInUs) problems.push('The earned income credit needs your main home to have been in the U.S. for more than half the year. Tick that box if it was.');
+    if (d.eicChildren > 0) {
+      details.dependents.forEach((person, i) => {
+        const who = `Dependent ${i + 1}`;
+        const born = Number(person.birthYear);
+        const months = Number(person.months);
+        if (!/^\d{4}$/.test(person.birthYear) || born > year || born < year - 120) { problems.push(`${who}: enter the year of birth.`); return; }
+        if (person.livedWithYou && (!Number.isInteger(months) || months < 7 || months > 12)) {
+          problems.push(`${who}: enter the months lived with you, 7 to 12 (7 if more than half the year but under 7 months; 12 if born during the year).`);
+          return;
+        }
+        if (person.livedWithYou && meetsEicAge(person, year)) eicChildren.push(person);
+      });
+      const complete = details.dependents.every(p => /^\d{4}$/.test(p.birthYear));
+      if (complete && eicChildren.length !== d.eicChildren) {
+        problems.push(`You answered that ${d.eicChildren} of your dependents qualify for the earned income credit, but the details fit ${eicChildren.length}. A qualifying child is under 19, a full-time student under 24, or permanently disabled, and lived with you for more than half the year.`);
+      }
+    }
+  }
+  details.dependents.forEach((person, i) => {
+    if (person.kind === 'child' && /^\d{4}$/.test(person.birthYear) && year - Number(person.birthYear) >= 17) {
+      problems.push(`Dependent ${i + 1}: born in ${person.birthYear}, so not under 17 at the end of ${year}. Count them as an other dependent instead.`);
+    }
+  });
 
   const deposit = details.directDeposit;
   const refund = estimate.refundOrOwed > 0;
@@ -198,7 +257,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
 
   const taxAfterCredits = d.tax - d.nonrefundable;
   const withheldTotal = d.withheld + d.additionalMedicareWithheld;
-  const otherPayments = d.refundable + d.excessSocialSecurity;
+  const otherPayments = d.eic + d.refundable + d.excessSocialSecurity;
   const deductions = d.standardDeduction + d.seniorTotal;
   const balance = d.totalPayments - d.totalTax;
 
@@ -212,6 +271,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   if (d.nonrefundable > 0) { lines['19'] = d.nonrefundable; lines['21'] = d.nonrefundable; }
   if (d.additionalMedicare > 0) lines['23'] = d.additionalMedicare;
   if (d.additionalMedicareWithheld > 0) lines['25c'] = d.additionalMedicareWithheld;
+  if (d.eic > 0) lines['27a'] = d.eic;
   if (d.refundable > 0) lines['28'] = d.refundable;
   if (d.excessSocialSecurity > 0) lines['31'] = d.excessSocialSecurity;
   if (otherPayments > 0) {
@@ -227,6 +287,8 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   };
   const checks: string[] = [status, 'digitalNo', 'designeeNo'];
   if (details.mainHomeInUs) checks.push('usHome');
+  if (d.eicTick27c) checks.push('noEic');
+  if (status === 'head_of_household' && details.marriedLivingApart) checks.push('separated');
   if (joint) {
     text.spouseFirst = details.spouse.firstName.trim();
     text.spouseLast = details.spouse.lastName.trim();
@@ -250,6 +312,8 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
     text[`depSsn${n}`] = digitsOf(person.ssn);
     text[`depRelation${n}`] = person.relationship.trim();
     if (person.livedWithYou) checks.push(`depLived${n}`, `depUs${n}`);
+    if (person.student) checks.push(`depStudent${n}`);
+    if (person.disabled) checks.push(`depDisabled${n}`);
     checks.push(person.kind === 'child' ? `depChild${n}` : `depOther${n}`);
   });
   if (wantsDeposit) {
@@ -282,6 +346,26 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   if (d.excessSocialSecurity > 0) {
     forms.push({ id: 'f1040s3', title: 'Schedule 3', text: header, checks: [], lines: { '11': d.excessSocialSecurity, '15': d.excessSocialSecurity } });
   }
+  if (d.eic > 0 && eicChildren.length > 0) {
+    const sei: Record<string, string> = { ...header };
+    const seiChecks: string[] = [];
+    // Three are enough for the largest credit, and all the form has room for.
+    eicChildren.slice(0, 3).forEach((child, i) => {
+      const n = i + 1;
+      sei[`name${n}`] = full(child);
+      sei[`ssn${n}`] = dashed(digitsOf(child.ssn));
+      [...child.birthYear].forEach((digit, q) => { sei[`year${n}${q + 1}`] = digit; });
+      sei[`rel${n}`] = child.relationship.trim();
+      sei[`months${n}`] = String(Number(child.months));
+      // Lines 4a and 4b are skipped for a child under 19.
+      const age = year - Number(child.birthYear);
+      if (age >= 19) {
+        if (child.student && age < 24) seiChecks.push(`studentYes${n}`);
+        else seiChecks.push(`studentNo${n}`, `disabledYes${n}`);
+      }
+    });
+    forms.push({ id: 'f1040sei', title: 'Schedule EIC', lines: {}, text: sei, checks: seiChecks });
+  }
   if (input.qualifyingChildren + input.otherDependents > 0 && d.childCreditAfterPhaseOut > 0) {
     const { perChild, refundablePerChild, otherDependent } = FEDERAL_YEARS[year].childTaxCredit;
     const s8: Record<string, number> = {
@@ -301,6 +385,9 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
       Object.assign(s8, { '16a': unused, '16b': cap, '17': Math.min(unused, cap), '18a': d.wages, '20': d.earnedPart, '27': d.refundable });
       if (d.wages > 2_500) { s8['19'] = d.wages - 2_500; s8Checks.push('line19Yes'); } else s8Checks.push('line19No');
       s8Checks.push(cap >= 5_100 ? 'line16bYes' : 'line16bNo');
+      if (d.partIIB) {
+        Object.assign(s8, { '21': d.partIIB.payroll, '23': d.partIIB.payroll, '24': d.partIIB.against, '25': d.partIIB.net, '26': d.partIIB.larger });
+      }
     }
     forms.push({ id: 'f1040s8', title: 'Schedule 8812', lines: s8, text: s8Text, checks: s8Checks });
   }
