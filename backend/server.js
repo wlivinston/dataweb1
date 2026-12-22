@@ -238,6 +238,13 @@ const datasetWriteLimiter = createLimiter({
 });
 app.use('/api/v1/datasets', applyLimiterToMethods(writeMethods, datasetWriteLimiter));
 
+const taxWriteLimiter = createLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: parsePositiveInt(process.env.RATE_LIMIT_TAX_MAX, 60, 1, 5000),
+  message: 'Too many tax document requests. Please try again shortly.',
+});
+app.use('/api/v1/tax', applyLimiterToMethods(writeMethods, taxWriteLimiter));
+
 /* -------------------- Parsers -------------------- */
 const webhookPrefixes = [
   '/api/v1/subscriptions/webhooks/stripe',
