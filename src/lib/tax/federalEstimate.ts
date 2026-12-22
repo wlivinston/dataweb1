@@ -53,6 +53,45 @@ export interface TaxInput {
   /** Someone else can claim the taxpayer (or spouse) as a dependent. */
   canBeClaimedAsDependent: boolean;
   w2s: W2[];
+  /**
+   * Round each line to whole dollars as it is worked out, the way a filed
+   * Form 1040 is. The download uses this; the on-screen estimate keeps cents.
+   */
+  wholeDollars?: boolean;
+}
+
+/** The amounts behind the lines, in dollars, for filling in the forms. */
+export interface EstimateDetail {
+  wages: number;
+  standardDeduction: number;
+  seniorStart: number;
+  seniorReduction: number;
+  seniorEach: number;
+  seniorTotal: number;
+  taxable: number;
+  tax: number;
+  childCreditThreshold: number;
+  /** Schedule 8812 line 10: income over the threshold, up to the next $1,000. */
+  childCreditExcess: number;
+  childCreditReduction: number;
+  childCreditAfterPhaseOut: number;
+  nonrefundable: number;
+  refundable: number;
+  /** 15% of wages above $2,500 (Schedule 8812 line 20). */
+  earnedPart: number;
+  /** Three or more children, and Schedule 8812 Part II-B would have to be worked. */
+  needsPartIIB: boolean;
+  medicareWages: number;
+  medicareWithheld: number;
+  regularMedicare: number;
+  additionalMedicareThreshold: number;
+  additionalMedicare: number;
+  additionalMedicareWithheld: number;
+  withheld: number;
+  excessSocialSecurity: number;
+  totalTax: number;
+  totalPayments: number;
+  mayQualifyForEic: boolean;
 }
 
 export interface EstimateLine {
@@ -75,6 +114,7 @@ export type Estimate =
       refundOrOwed: number;
       totalTax: number;
       totalPayments: number;
+      detail: EstimateDetail;
       /** Checks on the W-2s and situations worth a second look. */
       notes: string[];
       notIncluded: string[];
@@ -172,13 +212,15 @@ export function estimateFederalTax(input: TaxInput): Estimate {
 
   const notes: string[] = [];
   const lines: EstimateLine[] = [];
-  const sum = (pick: (w: W2) => number) => input.w2s.reduce((total, w) => total + cents(pick(w)), 0);
+  // Cents are kept while adding and only the total is rounded (1040 instructions).
+  const round = (c: number) => (input.wholeDollars ? roundToDollarCents(c) : c);
+  const sum = (pick: (w: W2) => number) => round(input.w2s.reduce((total, w) => total + cents(pick(w)), 0));
 
   // --- Income -------------------------------------------------------------
   const wagesCents = sum(w => w.wages);
   lines.push({ form: '1040 line 1a', label: 'Wages (W-2 box 1)', amount: dollars(wagesCents), kind: 'income', how: `${input.w2s.length} W-2${input.w2s.length > 1 ? 's' : ''}.` });
   const agiCents = wagesCents;
-  lines.push({ form: '1040 line 11', label: 'Adjusted gross income', amount: dollars(agiCents), kind: 'subtotal', how: 'Wages only; no other income or adjustments are included.' });
+  lines.push({ form: '1040 line 11a', label: 'Adjusted gross income', amount: dollars(agiCents), kind: 'subtotal', how: 'Wages only; no other income or adjustments are included.' });
 
   // --- Deductions ---------------------------------------------------------
   const people: Person[] = [input.taxpayer, ...(joint && input.spouse ? [input.spouse] : [])];
@@ -188,7 +230,7 @@ export function estimateFederalTax(input: TaxInput): Estimate {
     : table.additionalStandardDeduction.unmarried;
   const standardCents = cents(standardFor(table, input.filingStatus) + conditions * perCondition);
   lines.push({
-    form: '1040 line 12',
+    form: '1040 line 12e',
     label: 'Standard deduction',
     amount: dollars(standardCents),
     kind: 'deduction',
@@ -201,15 +243,19 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   }
 
   let seniorCents = 0;
+  let seniorEachCents = 0;
+  let seniorReductionCents = 0;
   const seniors = people.filter(p => p.age65OrOlder).length;
   if (table.seniorDeduction && seniors > 0) {
     if (input.filingStatus === 'married_separate') {
       notes.push('The senior deduction needs a joint return when married; it is not available on a separate return.');
     } else {
       const start = cents(joint ? table.seniorDeduction.phaseOutStart.joint : table.seniorDeduction.phaseOutStart.other);
-      const reduction = Math.round(Math.max(0, agiCents - start) * table.seniorDeduction.phaseOutRate);
+      const reduction = round(Math.round(Math.max(0, agiCents - start) * table.seniorDeduction.phaseOutRate));
       const each = Math.max(0, cents(table.seniorDeduction.perPerson) - reduction);
       seniorCents = each * seniors;
+      seniorEachCents = each;
+      seniorReductionCents = reduction;
       lines.push({
         form: 'Schedule 1-A',
         label: 'Senior deduction (age 65+)',
@@ -226,7 +272,8 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   lines.push({ form: '1040 line 15', label: 'Taxable income', amount: dollars(taxableCents), kind: 'subtotal' });
 
   // --- Tax ----------------------------------------------------------------
-  const { taxCents, how: taxHow } = incomeTaxCents(taxableCents, bracketsFor(table, input.filingStatus));
+  const { taxCents: exactTaxCents, how: taxHow } = incomeTaxCents(taxableCents, bracketsFor(table, input.filingStatus));
+  const taxCents = round(exactTaxCents);
   lines.push({ form: '1040 line 16', label: 'Income tax', amount: dollars(taxCents), kind: 'tax', how: taxHow });
 
   // --- Child tax credit and credit for other dependents (Schedule 8812) ----
@@ -234,11 +281,19 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   const tentativeCents = cents(input.qualifyingChildren * ctc.perChild + input.otherDependents * ctc.otherDependent);
   let nonrefundableCents = 0;
   let refundableCents = 0;
+  let earnedPart = 0;
+  let creditCents = 0;
+  let childExcessCents = 0;
+  let childReductionCents = 0;
+  let needsPartIIB = false;
+  const childThreshold = joint ? ctc.phaseOutStart.joint : ctc.phaseOutStart.other;
   if (tentativeCents > 0) {
-    const threshold = cents(joint ? ctc.phaseOutStart.joint : ctc.phaseOutStart.other);
+    const threshold = cents(childThreshold);
     const excess = Math.max(0, agiCents - threshold);
-    const reductionCents = excess > 0 ? Math.ceil(excess / cents(1000)) * cents(50) : 0;
-    const creditCents = Math.max(0, tentativeCents - reductionCents);
+    childExcessCents = Math.ceil(excess / cents(1000)) * cents(1000);
+    const reductionCents = (childExcessCents / cents(1000)) * cents(50);
+    childReductionCents = reductionCents;
+    creditCents = Math.max(0, tentativeCents - reductionCents);
     nonrefundableCents = Math.min(creditCents, taxCents);
     lines.push({
       form: '1040 line 19',
@@ -252,7 +307,7 @@ export function estimateFederalTax(input: TaxInput): Estimate {
     if (input.qualifyingChildren > 0) {
       const unused = creditCents - nonrefundableCents;
       const cap = cents(input.qualifyingChildren * ctc.refundablePerChild);
-      const earnedPart = Math.round(Math.max(0, wagesCents - cents(ACTC_EARNED_INCOME_FLOOR)) * ACTC_RATE);
+      earnedPart = round(Math.round(Math.max(0, wagesCents - cents(ACTC_EARNED_INCOME_FLOOR)) * ACTC_RATE));
       refundableCents = Math.min(unused, cap, earnedPart);
       if (refundableCents > 0) {
         lines.push({
@@ -263,7 +318,11 @@ export function estimateFederalTax(input: TaxInput): Estimate {
           how: `The unused credit, up to $${ctc.refundablePerChild.toLocaleString()} per child and 15% of wages above $2,500.`,
         });
       }
+      if (refundableCents > 0 && input.year >= 2026) {
+        notes.push('For 2026 the IRS is adding Schedule 3-A, which can reduce the refunded part of this credit depending on citizenship or immigration status. It is still a draft and is not applied here.');
+      }
       if (input.qualifyingChildren >= 3 && earnedPart < Math.min(unused, cap)) {
+        needsPartIIB = true;
         notes.push('With three or more children, Schedule 8812 has a second method that can give a larger refundable credit. It is not applied here, so the refund may be higher.');
       }
     }
@@ -271,22 +330,24 @@ export function estimateFederalTax(input: TaxInput): Estimate {
 
   // --- Additional Medicare Tax (Form 8959) --------------------------------
   const medicareWagesCents = sum(w => w.medicareWages);
-  const additionalMedicareCents = Math.round(
+  const additionalMedicareCents = round(Math.round(
     Math.max(0, medicareWagesCents - cents(ADDITIONAL_MEDICARE_THRESHOLD[input.filingStatus])) * ADDITIONAL_MEDICARE_RATE
-  );
+  ));
   if (additionalMedicareCents > 0) {
     lines.push({
-      form: 'Schedule 2 line 11',
+      form: input.year >= 2026 ? 'Schedule 2 line 17b' : 'Schedule 2 line 11',
       label: 'Additional Medicare Tax',
       amount: dollars(additionalMedicareCents),
       kind: 'tax',
       how: `0.9% of Medicare wages above $${ADDITIONAL_MEDICARE_THRESHOLD[input.filingStatus].toLocaleString()}.`,
     });
   }
-  const additionalMedicareWithheldCents = Math.max(0, sum(w => w.medicareWithheld) - Math.round(medicareWagesCents * MEDICARE_RATE));
+  const medicareWithheldCents = sum(w => w.medicareWithheld);
+  const regularMedicareCents = round(Math.round(medicareWagesCents * MEDICARE_RATE));
+  const additionalMedicareWithheldCents = Math.max(0, medicareWithheldCents - regularMedicareCents);
 
   const totalTaxCents = taxCents - nonrefundableCents + additionalMedicareCents;
-  lines.push({ form: '1040 line 24', label: 'Total tax', amount: dollars(totalTaxCents), kind: 'subtotal' });
+  lines.push({ form: input.year >= 2026 ? '1040 line 24a' : '1040 line 24', label: 'Total tax', amount: dollars(totalTaxCents), kind: 'subtotal' });
 
   // --- Payments -----------------------------------------------------------
   const withheldCents = sum(w => w.federalWithheld);
@@ -310,6 +371,7 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       excessSsCents += Math.max(0, creditable - ssMaxCents);
     }
   }
+  excessSsCents = round(excessSsCents);
   if (excessSsCents > 0) {
     lines.push({ form: 'Schedule 3 line 11', label: 'Excess Social Security tax withheld', amount: dollars(excessSsCents), kind: 'payment', how: `More than one employer withheld; the yearly maximum is $${dollars(ssMaxCents).toLocaleString()} per person.` });
   }
@@ -340,8 +402,11 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       notes.push(`${name}: box 6 ($${w.medicareWithheld.toLocaleString()}) is not what 1.45% of box 5 gives ($${dollars(expectedMedicare).toLocaleString()} expected). Check the numbers were copied correctly.`);
     }
   });
-  const eitcRange = input.qualifyingChildren > 0 ? 70_000 : 20_000;
-  if (dollars(agiCents) < eitcRange) {
+  // Any dependent may count as a qualifying child for this credit (a student
+  // under 24, say), so both kinds are counted: this only asks people to check.
+  const eicChildren = Math.min(3, input.qualifyingChildren + input.otherDependents);
+  const mayQualifyForEic = agiCents > 0 && dollars(agiCents) < table.eicIncomeLimit[joint ? 'joint' : 'other'][eicChildren];
+  if (mayQualifyForEic) {
     notes.push('At this income you may qualify for the earned income credit, which this estimate does not include. It would increase your refund.');
   }
 
@@ -352,6 +417,35 @@ export function estimateFederalTax(input: TaxInput): Estimate {
     refundOrOwed: dollars(resultCents),
     totalTax: dollars(totalTaxCents),
     totalPayments: dollars(totalPaymentsCents),
+    detail: {
+      wages: dollars(wagesCents),
+      standardDeduction: dollars(standardCents),
+      seniorStart: table.seniorDeduction ? (joint ? table.seniorDeduction.phaseOutStart.joint : table.seniorDeduction.phaseOutStart.other) : 0,
+      seniorReduction: dollars(seniorReductionCents),
+      seniorEach: dollars(seniorEachCents),
+      seniorTotal: dollars(seniorCents),
+      taxable: dollars(taxableCents),
+      tax: dollars(taxCents),
+      childCreditThreshold: childThreshold,
+      childCreditExcess: dollars(childExcessCents),
+      childCreditReduction: dollars(childReductionCents),
+      childCreditAfterPhaseOut: dollars(creditCents),
+      nonrefundable: dollars(nonrefundableCents),
+      refundable: dollars(refundableCents),
+      earnedPart: dollars(earnedPart),
+      needsPartIIB,
+      medicareWages: dollars(medicareWagesCents),
+      medicareWithheld: dollars(medicareWithheldCents),
+      regularMedicare: dollars(regularMedicareCents),
+      additionalMedicareThreshold: ADDITIONAL_MEDICARE_THRESHOLD[input.filingStatus],
+      additionalMedicare: dollars(additionalMedicareCents),
+      additionalMedicareWithheld: dollars(additionalMedicareWithheldCents),
+      withheld: dollars(withheldCents),
+      excessSocialSecurity: dollars(excessSsCents),
+      totalTax: dollars(totalTaxCents),
+      totalPayments: dollars(totalPaymentsCents),
+      mayQualifyForEic,
+    },
     notes,
     notIncluded: NOT_INCLUDED,
     sources: table.sources,
