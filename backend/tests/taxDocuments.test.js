@@ -1,0 +1,160 @@
+const crypto = require('node:crypto');
+
+process.env.DATASET_STORAGE_MODE = 'memory';
+process.env.FIELD_ENCRYPTION_KEYS = `a:${crypto.randomBytes(32).toString('base64')}`;
+process.env.FIELD_ENCRYPTION_ACTIVE_KEY_ID = 'a';
+
+// A signed-in user, and whether the session has entered its two-factor code.
+jest.mock('../middleware/auth', () => ({
+  authenticateToken: (req, res, next) => {
+    const id = req.headers['x-test-user'];
+    if (!id) return res.status(401).json({ success: false });
+    req.user = { id, aal: req.headers['x-test-aal'] || 'aal1' };
+    return next();
+  },
+}));
+
+const express = require('express');
+const request = require('supertest');
+const repository = require('../modules/tax/taxDocuments.repository');
+const service = require('../modules/tax/taxDocuments.service');
+const audit = require('../modules/audit/audit.service');
+
+/**
+ * Saved W-2s: stored only encrypted, only the fields the estimate uses, only
+ * for the owner, and only with two-factor sign-in.
+ */
+
+const app = express();
+app.use(express.json());
+app.use('/api/v1/tax', require('../api/v1/routes/tax'));
+
+const as = (user, aal = 'aal2') => ({
+  get: (path) => request(app).get(path).set('x-test-user', user).set('x-test-aal', aal),
+  post: (path, body) => request(app).post(path).set('x-test-user', user).set('x-test-aal', aal).send(body),
+  delete: (path) => request(app).delete(path).set('x-test-user', user).set('x-test-aal', aal),
+});
+
+const W2 = {
+  wages: 60000,
+  federalWithheld: 6000,
+  socialSecurityWages: 61500,
+  socialSecurityWithheld: 3813,
+  medicareWages: 61500,
+  medicareWithheld: 891.75,
+  employer: 'Acme Hardware Inc',
+  owner: 'taxpayer',
+};
+
+let recorded;
+beforeEach(() => {
+  repository.__reset();
+  recorded = jest.spyOn(audit, 'record');
+});
+afterEach(() => jest.restoreAllMocks());
+
+describe('two-factor sign-in is required', () => {
+  test.each([
+    ['list', (u) => u.get('/api/v1/tax/w2s'), 'tax.w2.list'],
+    ['save', (u) => u.post('/api/v1/tax/w2s', { taxYear: 2025, w2: W2 }), 'tax.w2.save'],
+    ['delete', (u) => u.delete('/api/v1/tax/w2s/anything'), 'tax.w2.delete'],
+  ])('%s with a password-only session is refused, and the refusal is audited', async (_, call, action) => {
+    const res = await call(as('alice', 'aal1'));
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('TWO_FACTOR_REQUIRED');
+    expect(recorded).toHaveBeenCalledWith(expect.objectContaining({ action, outcome: 'denied' }));
+    expect(await repository.__rawRows()).toHaveLength(0);
+  });
+
+  test('not signed in at all is a 401', async () => {
+    expect((await request(app).get('/api/v1/tax/w2s')).status).toBe(401);
+  });
+});
+
+describe('saving a W-2', () => {
+  test('is stored only encrypted, and reads back exactly', async () => {
+    const saved = await as('alice').post('/api/v1/tax/w2s', { taxYear: 2025, w2: W2 });
+    expect(saved.status).toBe(201);
+    expect(saved.body.data).toMatchObject({ taxYear: 2025, kind: 'w2', w2: W2 });
+
+    const [raw] = await repository.__rawRows();
+    expect(raw.payload.startsWith('enc:v1:a:')).toBe(true);
+    const stored = JSON.stringify(raw);
+    for (const secret of ['Acme', '60000', '891.75', '3813']) expect(stored).not.toContain(secret);
+
+    const listed = await as('alice').get('/api/v1/tax/w2s');
+    expect(listed.body.data).toEqual([expect.objectContaining({ id: saved.body.data.id, taxYear: 2025, w2: W2 })]);
+  });
+
+  test('missing boxes are saved as 0 and amounts kept to the cent', async () => {
+    const saved = await as('alice').post('/api/v1/tax/w2s', { taxYear: 2026, w2: { wages: 1234.567 } });
+    expect(saved.body.data.w2).toEqual({
+      wages: 1234.57, federalWithheld: 0, socialSecurityWages: 0, socialSecurityWithheld: 0,
+      medicareWages: 0, medicareWithheld: 0, employer: null, owner: 'taxpayer',
+    });
+  });
+
+  test.each([
+    ['a Social Security number', { ...W2, ssn: '111-22-3333' }, 'not: ssn'],
+    ['any other field', { ...W2, notes: 'x' }, 'not: notes'],
+    ['a negative amount', { ...W2, wages: -1 }, 'wages must be'],
+    ['an amount as text', { ...W2, wages: '60000' }, 'wages must be'],
+    ['an unknown owner', { ...W2, owner: 'child' }, 'owner must be'],
+  ])('%s is refused and nothing is stored', async (_, w2, message) => {
+    const res = await as('alice').post('/api/v1/tax/w2s', { taxYear: 2025, w2 });
+    expect(res.status).toBe(400);
+    expect(res.body.error.message).toContain(message);
+    expect(await repository.__rawRows()).toHaveLength(0);
+  });
+
+  test('the audit trail records the year, never the amounts or employer', async () => {
+    await as('alice').post('/api/v1/tax/w2s', { taxYear: 2025, w2: W2 });
+    const events = JSON.stringify(recorded.mock.calls.map(([event]) => ({ ...event, req: undefined })));
+    expect(events).toContain('"taxYear":2025');
+    for (const secret of ['Acme', '60000', '6000', '891.75']) expect(events).not.toContain(secret);
+  });
+
+  test(`a user can keep at most ${service.MAX_DOCUMENTS}`, async () => {
+    for (let i = 0; i < service.MAX_DOCUMENTS; i++) {
+      await service.saveW2({ ownerId: 'alice', taxYear: 2025, w2: { wages: i } });
+    }
+    const res = await as('alice').post('/api/v1/tax/w2s', { taxYear: 2025, w2: W2 });
+    expect(res.status).toBe(409);
+  });
+});
+
+describe('only the owner', () => {
+  test('sees and deletes their documents', async () => {
+    const mine = (await as('alice').post('/api/v1/tax/w2s', { taxYear: 2025, w2: W2 })).body.data;
+    await as('bob').post('/api/v1/tax/w2s', { taxYear: 2025, w2: { ...W2, employer: 'Bob Co' } });
+
+    const bobs = (await as('bob').get('/api/v1/tax/w2s')).body.data;
+    expect(bobs.map(d => d.w2.employer)).toEqual(['Bob Co']);
+
+    expect((await as('bob').delete(`/api/v1/tax/w2s/${mine.id}`)).status).toBe(404);
+    expect((await as('alice').get('/api/v1/tax/w2s')).body.data).toHaveLength(1);
+
+    expect((await as('alice').delete(`/api/v1/tax/w2s/${mine.id}`)).status).toBe(200);
+    expect((await as('alice').get('/api/v1/tax/w2s')).body.data).toHaveLength(0);
+    expect((await as('alice').delete(`/api/v1/tax/w2s/${mine.id}`)).status).toBe(404);
+  });
+});
+
+describe('fails closed', () => {
+  test('with no encryption key, a W-2 is refused rather than stored in the clear', async () => {
+    const saved = [process.env.FIELD_ENCRYPTION_KEYS, process.env.FIELD_ENCRYPTION_ACTIVE_KEY_ID];
+    delete process.env.FIELD_ENCRYPTION_KEYS;
+    delete process.env.FIELD_ENCRYPTION_ACTIVE_KEY_ID;
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const unkeyed = require('../modules/tax/taxDocuments.service');
+        const unkeyedRepo = require('../modules/tax/taxDocuments.repository');
+        await expect(unkeyed.saveW2({ ownerId: 'alice', taxYear: 2025, w2: W2 }))
+          .rejects.toMatchObject({ statusCode: 503, code: 'ENCRYPTION_UNAVAILABLE' });
+        expect(await unkeyedRepo.__rawRows()).toHaveLength(0);
+      });
+    } finally {
+      [process.env.FIELD_ENCRYPTION_KEYS, process.env.FIELD_ENCRYPTION_ACTIVE_KEY_ID] = saved;
+    }
+  });
+});

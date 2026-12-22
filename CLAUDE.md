@@ -196,6 +196,13 @@ is never read. Boxes read from a PDF are marked and the estimate is withheld unt
 ticks that they checked them. `w2Read.test.ts` builds W-2 PDFs with jsPDF and reads them back
 through the real pdf.js extraction.
 
+**Saved W-2s** (`backend/modules/tax`, `/api/v1/tax/w2s`, `lib/taxDocuments.ts`): optional "Save
+to my account". The whole W-2 is one fieldCrypto value in `tax_documents.payload` (a CHECK
+constraint rejects anything not `enc:v1:`), and it is refused with 503 rather than stored in the
+clear. Only the six boxes, employer and owner are accepted; any other field - an SSN above all -
+is a 400. Every route needs **two-factor sign-in** (`req.user.aal === 'aal2'`, else 403
+`TWO_FACTOR_REQUIRED`, audited); audit records carry the year, never amounts or employer.
+
 ### Upload path
 
 `components/FunctionalDataUpload.tsx` is the hub: file → `lib/excelRows.ts` (shared by the

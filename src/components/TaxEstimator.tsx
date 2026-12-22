@@ -1,5 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react'
-import { AlertTriangle, FileUp, Info, Lock, Plus, Trash2 } from 'lucide-react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, CheckCircle, FileUp, Info, Lock, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -8,6 +8,8 @@ import { estimateFederalTax, type TaxInput, type W2 } from '@/lib/tax/federalEst
 import { FEDERAL_YEARS, type FilingStatus } from '@/lib/tax/federalTables'
 import { parseMoney } from '@/lib/money'
 import type { W2Read } from '@/lib/tax/w2Parse'
+import { useAuth } from '@/hooks/useAuth'
+import { deleteSavedW2, listSavedW2s, needsTwoFactor, saveW2, type SavedW2, type SavedW2Values } from '@/lib/taxDocuments'
 
 /** What was read from a PDF into one W-2 card, until the user confirms it. */
 interface PdfFill {
@@ -70,6 +72,31 @@ const TaxEstimator: React.FC = () => {
   const fileInput = useRef<HTMLInputElement>(null)
   const joint = status === 'married_joint'
 
+  // --- Saved W-2s (encrypted on the server; two-factor sign-in required) ---
+  const { user, session, assurance } = useAuth()
+  const token = user && assurance.satisfied ? session?.access_token ?? null : null
+  const [saved, setSaved] = useState<SavedW2[] | null>(null)
+  const [savedState, setSavedState] = useState<'idle' | 'loading' | 'needs-2fa' | 'error'>('idle')
+  const [savedMessage, setSavedMessage] = useState<{ text: string; error: boolean } | null>(null)
+  /** Which saved document each W-2 card holds, and whether it changed since. */
+  const [savedAs, setSavedAs] = useState<Record<number, { id: string; changed: boolean }>>({})
+  const [savingId, setSavingId] = useState<number | null>(null)
+
+  const refreshSaved = useCallback(async () => {
+    if (!token) return
+    setSavedState('loading')
+    try {
+      setSaved(await listSavedW2s(token))
+      setSavedState('idle')
+    } catch (error) {
+      setSaved(null)
+      setSavedState(needsTwoFactor(error) ? 'needs-2fa' : 'error')
+      setSavedMessage({ text: error instanceof Error ? error.message : 'Your saved W-2s could not be loaded.', error: true })
+    }
+  }, [token])
+
+  useEffect(() => { void refreshSaved() }, [refreshSaved])
+
   const unreadable = useMemo(() => {
     const bad: string[] = []
     drafts.forEach((draft, index) => {
@@ -113,6 +140,7 @@ const TaxEstimator: React.FC = () => {
 
   const update = (id: number, key: BoxKey | 'employer' | 'owner', value: string) => {
     setDrafts(list => list.map(draft => (draft.id === id ? { ...draft, [key]: value } : draft)))
+    setSavedAs(map => (map[id] && !map[id].changed ? { ...map, [id]: { ...map[id], changed: true } } : map))
     // A box the user typed over is theirs, not the PDF's.
     setPdfFills(fills => {
       const fill = fills[id]
@@ -122,6 +150,67 @@ const TaxEstimator: React.FC = () => {
   }
 
   const unconfirmed = drafts.some(draft => pdfFills[draft.id] && !pdfFills[draft.id].confirmed)
+
+  const valuesOf = (draft: W2Draft): SavedW2Values | null => {
+    const values: Partial<SavedW2Values> = { employer: draft.employer.trim() || null, owner: draft.owner }
+    for (const { key } of BOXES) {
+      const raw = draft[key].trim()
+      const amount = raw === '' ? 0 : parseMoney(raw)
+      if (amount === null || amount < 0) return null
+      values[key] = amount
+    }
+    return values as SavedW2Values
+  }
+
+  const saveDraft = async (draft: W2Draft) => {
+    if (!token) return
+    const values = valuesOf(draft)
+    if (!values) {
+      setSavedMessage({ text: 'Fix the boxes that could not be read as amounts before saving.', error: true })
+      return
+    }
+    setSavingId(draft.id)
+    setSavedMessage(null)
+    try {
+      const doc = await saveW2(token, year, values)
+      // Saving changes replaces the earlier copy rather than keeping both.
+      const previous = savedAs[draft.id]
+      if (previous) await deleteSavedW2(token, previous.id).catch(() => undefined)
+      setSavedAs(map => ({ ...map, [draft.id]: { id: doc.id, changed: false } }))
+      setSavedMessage({ text: `Saved ${values.employer ?? 'the W-2'} for ${year}, encrypted.`, error: false })
+      await refreshSaved()
+    } catch (error) {
+      if (needsTwoFactor(error)) setSavedState('needs-2fa')
+      setSavedMessage({ text: error instanceof Error ? error.message : 'The W-2 could not be saved.', error: true })
+    } finally {
+      setSavingId(null)
+    }
+  }
+
+  const applySaved = (doc: SavedW2) => {
+    const id = nextId
+    const draft: W2Draft = { ...emptyW2(id, doc.w2.owner), employer: doc.w2.employer ?? '' }
+    for (const { key } of BOXES) draft[key] = doc.w2[key] ? formatBox(doc.w2[key]) : ''
+    // Replace the empty starting card instead of adding beside it.
+    const blank = drafts.find(d => !d.employer && BOXES.every(({ key }) => d[key].trim() === '') && !pdfFills[d.id] && !savedAs[d.id])
+    setDrafts(list => (blank ? list.map(d => (d.id === blank.id ? { ...draft, id: blank.id } : d)) : [...list, draft]))
+    setSavedAs(map => ({ ...map, [blank ? blank.id : id]: { id: doc.id, changed: false } }))
+    if (!blank) setNextId(n => n + 1)
+    if (doc.taxYear !== year && years.includes(doc.taxYear)) setYear(doc.taxYear)
+  }
+
+  const removeSaved = async (doc: SavedW2) => {
+    if (!token) return
+    if (!window.confirm(`Delete the saved W-2${doc.w2.employer ? ` from ${doc.w2.employer}` : ''} (${doc.taxYear})? This cannot be undone.`)) return
+    try {
+      await deleteSavedW2(token, doc.id)
+      setSavedAs(map => Object.fromEntries(Object.entries(map).filter(([, v]) => v.id !== doc.id)))
+      setSavedMessage({ text: 'Deleted.', error: false })
+      await refreshSaved()
+    } catch (error) {
+      setSavedMessage({ text: error instanceof Error ? error.message : 'The W-2 could not be deleted.', error: true })
+    }
+  }
 
   const onPdf = async (file: File) => {
     setReading(true)
@@ -182,7 +271,7 @@ const TaxEstimator: React.FC = () => {
         </p>
         <p className="mt-2 flex items-center gap-2 text-sm text-gray-500">
           <Lock className="h-4 w-4" aria-hidden="true" />
-          Worked out in your browser. Nothing you type here is sent or saved.
+          Worked out in your browser. Nothing you type here is sent or saved unless you choose &quot;Save to my account&quot;.
         </p>
       </div>
 
@@ -228,6 +317,49 @@ const TaxEstimator: React.FC = () => {
                   <Input id="tax-others" inputMode="numeric" value={others} onChange={e => setOthers(e.target.value.replace(/\D/g, ''))} />
                 </div>
               </div>
+            </CardContent>
+          </Card>
+
+          <Card data-testid="saved-w2s">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-lg flex items-center gap-2"><ShieldCheck className="h-5 w-5 text-green-600" aria-hidden="true" /> Your saved W-2s</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-2 text-sm">
+              {!user ? (
+                <p className="text-gray-600">Sign in to keep your W-2s in your account. They are stored encrypted and need two-factor sign-in to open.</p>
+              ) : !token ? (
+                <p className="text-gray-600">Finish signing in to see your saved W-2s.</p>
+              ) : savedState === 'needs-2fa' ? (
+                <p className="text-amber-800" role="status">
+                  Saving tax documents needs two-factor sign-in. Turn it on with the shield button in the top bar, then come back here.
+                </p>
+              ) : savedState === 'loading' && saved === null ? (
+                <p className="text-gray-500">Loading…</p>
+              ) : savedState === 'error' ? (
+                <p className="text-red-700" role="alert">{savedMessage?.text}</p>
+              ) : saved && saved.length > 0 ? (
+                <ul className="divide-y">
+                  {saved.map(doc => (
+                    <li key={doc.id} className="flex items-center justify-between gap-2 py-1.5">
+                      <span>
+                        <strong>{doc.taxYear}</strong> · {doc.w2.employer || 'W-2'} · wages {formatBox(doc.w2.wages)}
+                        {doc.w2.owner === 'spouse' ? ' (spouse)' : ''}
+                      </span>
+                      <span className="flex gap-1 shrink-0">
+                        <Button type="button" size="sm" variant="outline" onClick={() => applySaved(doc)}>Use</Button>
+                        <Button type="button" size="sm" variant="ghost" onClick={() => void removeSaved(doc)} aria-label={`Delete saved W-2 ${doc.w2.employer || ''} ${doc.taxYear}`}>
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-gray-600">None saved yet. Use &quot;Save to my account&quot; on a W-2 below.</p>
+              )}
+              {savedMessage && savedState === 'idle' && (
+                <p className={savedMessage.error ? 'text-red-700' : 'text-green-800'} role={savedMessage.error ? 'alert' : 'status'}>{savedMessage.text}</p>
+              )}
             </CardContent>
           </Card>
 
@@ -321,6 +453,25 @@ const TaxEstimator: React.FC = () => {
                     </div>
                   ))}
                 </div>
+                {token && savedState !== 'needs-2fa' && (
+                  <div className="flex items-center gap-2 pt-1">
+                    {savedAs[draft.id] && !savedAs[draft.id].changed ? (
+                      <span className="flex items-center gap-1 text-sm text-green-700"><CheckCircle className="h-4 w-4" aria-hidden="true" /> Saved to your account</span>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void saveDraft(draft)}
+                        disabled={savingId === draft.id || (pdfFills[draft.id] && !pdfFills[draft.id].confirmed) || BOXES.every(({ key }) => draft[key].trim() === '')}
+                        title={pdfFills[draft.id] && !pdfFills[draft.id].confirmed ? 'Tick that you checked the boxes first' : undefined}
+                      >
+                        <Save className="h-4 w-4 mr-1" />
+                        {savingId === draft.id ? 'Saving…' : savedAs[draft.id] ? 'Save changes' : 'Save to my account'}
+                      </Button>
+                    )}
+                  </div>
+                )}
                 {!joint && draft.owner === 'spouse' && (
                   <p className="text-xs text-amber-700">This is marked as your spouse&apos;s W-2; it is only used on a joint return.</p>
                 )}

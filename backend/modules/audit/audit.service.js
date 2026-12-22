@@ -17,6 +17,7 @@ const ACTIONS = new Set([
   'dataset.create', 'dataset.append', 'dataset.complete', 'dataset.read', 'dataset.rows.read',
   'dataset.delete', 'dataset.list', 'analytics.query',
   'auth.mfa_required', 'auth.mfa_verify',
+  'tax.w2.save', 'tax.w2.list', 'tax.w2.delete',
 ]);
 
 const OUTCOMES = new Set(['ok', 'denied', 'error']);

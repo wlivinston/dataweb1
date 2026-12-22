@@ -383,6 +383,78 @@ paths:
       responses:
         '200':
           description: Subscription result
+  /tax/w2s:
+    get:
+      tags: [tax]
+      summary: The signed-in user's saved W-2s, decrypted (two-factor sign-in required)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Saved W-2s
+        '403':
+          description: Two-factor sign-in is not on, or the code was not entered (TWO_FACTOR_REQUIRED)
+    post:
+      tags: [tax]
+      summary: Save a W-2, encrypted (two-factor sign-in required)
+      description: >
+        Only the six box amounts, the employer and whose W-2 it is are accepted; any other field
+        (a Social Security number above all) is refused. The document is stored encrypted, and
+        refused with 503 ENCRYPTION_UNAVAILABLE rather than stored in the clear.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [taxYear, w2]
+              properties:
+                taxYear:
+                  type: integer
+                w2:
+                  type: object
+                  properties:
+                    wages: { type: number }
+                    federalWithheld: { type: number }
+                    socialSecurityWages: { type: number }
+                    socialSecurityWithheld: { type: number }
+                    medicareWages: { type: number }
+                    medicareWithheld: { type: number }
+                    employer: { type: string }
+                    owner: { type: string, enum: [taxpayer, spouse] }
+                  additionalProperties: false
+      responses:
+        '201':
+          description: Saved
+        '400':
+          description: Invalid or unexpected fields
+        '403':
+          description: Two-factor sign-in required
+        '409':
+          description: Document limit reached
+        '503':
+          description: Encryption not configured
+  /tax/w2s/{id}:
+    delete:
+      tags: [tax]
+      summary: Delete one of the user's saved W-2s (two-factor sign-in required)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deleted
+        '403':
+          description: Two-factor sign-in required
+        '404':
+          description: Not found
   /audit/me:
     get:
       tags: [audit]
