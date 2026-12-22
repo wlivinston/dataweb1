@@ -13,7 +13,7 @@
 import { estimateFederalTax, type EstimateDetail, type TaxInput } from './federalEstimate';
 import { FEDERAL_YEARS } from './federalTables';
 import { KIDDIE_TAX_LIMIT, SCHEDULE_B_LIMIT } from './investmentIncome';
-import { shownOnW2, type ClaimLines } from './tipsOvertime';
+import { einOf, shownOnW2, type ClaimLines } from './tipsOvertime';
 import formFields from './formFields.json';
 
 export type FormId = 'f1040' | 'f1040s1a' | 'f1040s2' | 'f1040s3' | 'f1040sb' | 'f1040sei' | 'f1040s8' | 'f8959' | 'f8960';
@@ -142,12 +142,6 @@ const DIVIDEND_ROWS = 15;
 
 /** Rows printed on the 2026 Schedule 1-A, lines 4 and 16. */
 const EMPLOYER_ROWS = 5;
-
-/** An employer identification number as the form prints it, or null. */
-export const einOf = (value: string | undefined): string | null => {
-  const match = /^\s*(\d{2})[-\s]?(\d{7})\s*$/.exec(value ?? '');
-  return match ? `${match[1]}-${match[2]}` : null;
-};
 
 const payersOf = (input: TaxInput) => ({
   interest: (input.interest ?? []).map(f => ({ payer: f.payer.trim(), amount: f.interest + f.treasury })).filter(f => f.amount > 0),

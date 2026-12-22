@@ -94,7 +94,30 @@ describe('saving a W-2', () => {
     });
   });
 
+  test('tips, overtime and the employer number are kept when the W-2 has them, encrypted', async () => {
+    const w2 = { ...W2, socialSecurityTips: 9000.5, codeTP: 8500, codeTT: 700, ein: '52-1234567' };
+    const saved = await as('alice').post('/api/v1/tax/w2s', { taxYear: 2026, w2 });
+    expect(saved.status).toBe(201);
+    expect(saved.body.data.w2).toEqual(w2);
+    const stored = JSON.stringify(await repository.__rawRows());
+    const events = JSON.stringify(recorded.mock.calls.map(([event]) => ({ ...event, req: undefined })));
+    for (const secret of ['1234567', '9000.5', '8500']) {
+      expect(stored).not.toContain(secret);
+      expect(events).not.toContain(secret);
+    }
+  });
+
+  test('a Social Security number sent as the employer number is refused, and not repeated', async () => {
+    for (const ein of ['123-45-6789', '123456789', 521234567]) {
+      const res = await as('alice').post('/api/v1/tax/w2s', { taxYear: 2026, w2: { ...W2, ein } });
+      expect([res.status, res.body.error.message.includes(String(ein))]).toEqual([400, false]);
+    }
+    expect(await repository.__rawRows()).toHaveLength(0);
+  });
+
   test.each([
+    ['negative tips', { ...W2, socialSecurityTips: -1 }, 'socialSecurityTips must be'],
+    ['overtime as text', { ...W2, codeTT: '700' }, 'codeTT must be'],
     ['a Social Security number', { ...W2, ssn: '111-22-3333' }, 'not: ssn'],
     ['any other field', { ...W2, notes: 'x' }, 'not: notes'],
     ['a negative amount', { ...W2, wages: -1 }, 'wages must be'],

@@ -398,7 +398,7 @@ paths:
       tags: [tax]
       summary: Save a W-2, encrypted (two-factor sign-in required)
       description: >
-        Only the six box amounts, the employer and whose W-2 it is are accepted; any other field
+        Only the box amounts, the employer (name and number) and whose W-2 it is are accepted; any other field
         (a Social Security number above all) is refused. The document is stored encrypted, and
         refused with 503 ENCRYPTION_UNAVAILABLE rather than stored in the clear.
       security:
@@ -422,6 +422,10 @@ paths:
                     socialSecurityWithheld: { type: number }
                     medicareWages: { type: number }
                     medicareWithheld: { type: number }
+                    socialSecurityTips: { type: number, description: Box 7 }
+                    codeTP: { type: number, description: 'Box 12, code TP' }
+                    codeTT: { type: number, description: 'Box 12, code TT' }
+                    ein: { type: string, pattern: '^\d{2}-\d{7}$', description: 'Box b, the employer identification number' }
                     employer: { type: string }
                     owner: { type: string, enum: [taxpayer, spouse] }
                   additionalProperties: false

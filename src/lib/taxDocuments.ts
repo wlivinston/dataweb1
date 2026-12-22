@@ -1,8 +1,8 @@
 // Saved W-2s, through /api/v1/tax/w2s.
 //
 // The server stores each W-2 encrypted and needs two-factor sign-in to save or
-// read one. Only the six box amounts, the employer and whose W-2 it is are
-// sent - never a Social Security number.
+// read one. Only the box amounts, the employer (name and number) and whose
+// W-2 it is are sent - never a Social Security number.
 
 import { getApiUrl } from './publicConfig'
 
@@ -14,6 +14,11 @@ export interface SavedW2Values {
   medicareWages: number
   medicareWithheld: number
   employer: string | null
+  /** Only when the W-2 has them: box 7, box 12 codes TP and TT, and box b. */
+  socialSecurityTips?: number
+  codeTP?: number
+  codeTT?: number
+  ein?: string
   owner: 'taxpayer' | 'spouse'
 }
 

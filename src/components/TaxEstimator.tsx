@@ -13,7 +13,9 @@ import EarnedIncomeQuestions from '@/components/EarnedIncomeQuestions'
 import InvestmentIncome from '@/components/InvestmentIncome'
 import { statementsFrom, unreadable1099Boxes, type Form1099Draft } from '@/lib/tax/investmentDrafts'
 import TipsOvertime from '@/components/TipsOvertime'
-import { answersOf, emptyTipsOvertimeDraft, payOf, unusablePay } from '@/lib/tax/tipsOvertimeDrafts'
+import { shownOnW2 } from '@/lib/tax/tipsOvertime'
+import { PAY_NAMES, type W2PayKey } from '@/lib/tax/w2Parse'
+import { answersOf, applySavedPay, emptyTipsOvertimeDraft, fillPay, payOf, payToSave, stillUnread, unusablePay, type TipsOvertimeDraft } from '@/lib/tax/tipsOvertimeDrafts'
 import { emptyEicAnswers } from '@/lib/tax/earnedIncomeCredit'
 import { deleteSavedW2, listSavedW2s, needsTwoFactor, saveW2, type SavedW2, type SavedW2Values } from '@/lib/taxDocuments'
 
@@ -25,6 +27,10 @@ interface PdfFill {
   unread: BoxKey[]
   /** The piece of the picture each box was read from. */
   snippets: Partial<Record<BoxKey, string>>
+  /** Tips, overtime and employer number read into the "Tips and overtime" card, as they stood in the file. */
+  pay: Array<{ key: W2PayKey | 'ein'; name: string; value: string; snippet?: string }>
+  /** Of those, the ones seen but not read. */
+  payUnread: W2PayKey[]
   /** Boxes filled from the PDF that the user has not edited since. */
   fromPdf: BoxKey[]
   conflicts: BoxKey[]
@@ -169,7 +175,13 @@ const TaxEstimator: React.FC = () => {
   }
 
   const unread = (draft: W2Draft) => BOXES.filter(({ key }) => pdfFills[draft.id]?.unread.includes(key) && draft[key].trim() === '')
-  const notConfirmed = (draft: W2Draft) => Boolean(pdfFills[draft.id]) && (!pdfFills[draft.id].confirmed || unread(draft).length > 0)
+  // Only what the tips and overtime card shows for this W-2 can be typed there.
+  const payShown = (draft: W2Draft) => status !== 'married_separate' && (joint || draft.owner === 'taxpayer')
+  const unreadPay = (draft: W2Draft) => !payShown(draft) ? [] : stillUnread(tipsOvertime, draft.id, pdfFills[draft.id]?.payUnread ?? [], year)
+  // The employer number is used only on a form that lists tips or overtime.
+  const payRead = (draft: W2Draft) => (pdfFills[draft.id]?.pay ?? []).filter(p => p.key !== 'ein' || (shownOnW2(year) && (tipsOvertime.tips || tipsOvertime.overtime)))
+  const toType = (draft: W2Draft) => [...unread(draft).map(b => `box ${b.box}`), ...unreadPay(draft).map(key => `${PAY_NAMES[key].replace(/^B/, 'b')} (under Tips and overtime)`)]
+  const notConfirmed = (draft: W2Draft) => Boolean(pdfFills[draft.id]) && (!pdfFills[draft.id].confirmed || toType(draft).length > 0)
   const unconfirmed = drafts.some(notConfirmed)
 
   const valuesOf = (draft: W2Draft): SavedW2Values | null => {
@@ -190,10 +202,15 @@ const TaxEstimator: React.FC = () => {
       setSavedMessage({ text: 'Fix the boxes that could not be read as amounts before saving.', error: true })
       return
     }
+    const extra = payToSave(tipsOvertime, draft.id, year)
+    if (extra.ok === false) {
+      setSavedMessage({ text: extra.problem, error: true })
+      return
+    }
     setSavingId(draft.id)
     setSavedMessage(null)
     try {
-      const doc = await saveW2(token, year, values)
+      const doc = await saveW2(token, year, { ...values, ...extra.pay })
       // Saving changes replaces the earlier copy rather than keeping both.
       const previous = savedAs[draft.id]
       if (previous) await deleteSavedW2(token, previous.id).catch(() => undefined)
@@ -208,6 +225,13 @@ const TaxEstimator: React.FC = () => {
     }
   }
 
+  /** An edit in the tips and overtime card also changes the W-2 it belongs to. */
+  const changeTipsOvertime = (next: TipsOvertimeDraft) => {
+    setSavedAs(map => Object.fromEntries(Object.entries(map).map(([id, doc]) =>
+      [id, next.pay[Number(id)] !== tipsOvertime.pay[Number(id)] ? { ...doc, changed: true } : doc])))
+    setTipsOvertime(next)
+  }
+
   const applySaved = (doc: SavedW2) => {
     const id = nextId
     const draft: W2Draft = { ...emptyW2(id, doc.w2.owner), employer: doc.w2.employer ?? '' }
@@ -215,6 +239,7 @@ const TaxEstimator: React.FC = () => {
     // Replace the empty starting card instead of adding beside it.
     const blank = drafts.find(d => !d.employer && BOXES.every(({ key }) => d[key].trim() === '') && !pdfFills[d.id] && !savedAs[d.id])
     setDrafts(list => (blank ? list.map(d => (d.id === blank.id ? { ...draft, id: blank.id } : d)) : [...list, draft]))
+    setTipsOvertime(current => applySavedPay(current, blank ? blank.id : id, doc.w2))
     setSavedAs(map => ({ ...map, [blank ? blank.id : id]: { id: doc.id, changed: false } }))
     if (!blank) setNextId(n => n + 1)
     if (doc.taxYear !== year && years.includes(doc.taxYear)) setYear(doc.taxYear)
@@ -241,10 +266,10 @@ const TaxEstimator: React.FC = () => {
       const { readW2File } = await import('@/lib/tax/w2Pdf')
       const { read: result, from } = await readW2File(file)
       const source = from === 'picture' ? 'picture' as const : 'PDF' as const
-      const snippets: PdfFill['snippets'] = {}
+      const snippets: Partial<Record<BoxKey | W2PayKey | 'ein', string>> = {}
       if (result.ok && result.snippets) {
         const { pictureUrl } = await import('@/lib/tax/w2Ocr')
-        for (const [key, picture] of Object.entries(result.snippets)) snippets[key as BoxKey] = pictureUrl(picture)
+        for (const [key, picture] of Object.entries(result.snippets)) snippets[key as keyof typeof snippets] = pictureUrl(picture)
       }
       if (!result.ok) {
         setUploadMessage({ tone: 'error', text: `${file.name}: ${result.reason}` })
@@ -261,6 +286,7 @@ const TaxEstimator: React.FC = () => {
       for (const key of filled) draft[key] = formatBox(result.boxes[key]!.value)
       setDrafts(list => (blank ? list.map(d => (d.id === id ? draft : d)) : [...list, draft]))
       if (!blank) setNextId(n => n + 1)
+      setTipsOvertime(current => fillPay(current, id, result))
       const notes = [...result.notes]
       if (result.year !== null) {
         if (years.includes(result.year)) {
@@ -271,6 +297,8 @@ const TaxEstimator: React.FC = () => {
         } else {
           notes.unshift(`This W-2 is for ${result.year}, which this estimate does not support yet.`)
         }
+      } else {
+        notes.unshift(`The year on this W-2 could not be read. Check that the tax year above (${year}) is the one printed on it.`)
       }
       setPdfFills(fills => ({
         ...fills,
@@ -279,6 +307,11 @@ const TaxEstimator: React.FC = () => {
           source,
           unread: BOXES.map(b => b.key).filter(key => !result.boxes[key]),
           snippets,
+          pay: [
+            ...(Object.keys(result.pay) as W2PayKey[]).map(key => ({ key, name: PAY_NAMES[key], value: formatBox(result.pay[key]!.value), snippet: snippets[key] })),
+            ...(result.ein ? [{ key: 'ein' as const, name: 'Box b, employer number', value: result.ein, snippet: snippets.ein }] : []),
+          ],
+          payUnread: result.payUnread,
           fromPdf: filled,
           conflicts: filled.filter(key => result.boxes[key]!.confidence === 'conflict'),
           notes,
@@ -437,16 +470,29 @@ const TaxEstimator: React.FC = () => {
                     {pdfFills[draft.id].notes.length > 0 && (
                       <ul className="list-disc pl-5 space-y-0.5">{pdfFills[draft.id].notes.map(n => <li key={n}>{n}</li>)}</ul>
                     )}
+                    {payRead(draft).length > 0 && (
+                      <div data-testid="w2-pay-read">
+                        <p>Also read from this W-2, to check too. You can change them under Tips and overtime below.</p>
+                        <ul className="mt-1 space-y-1">
+                          {payRead(draft).map(p => (
+                            <li key={p.name}>
+                              {p.name}: <strong>{p.value}</strong>
+                              {p.snippet && <img src={p.snippet} alt={`${p.name} in your picture`} className="mt-1 max-h-14 max-w-full rounded border border-gray-200 bg-white object-contain" />}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                     <label className="flex items-center gap-2 font-medium">
                       <input
                         type="checkbox"
                         checked={!notConfirmed(draft)}
-                        disabled={unread(draft).length > 0}
+                        disabled={toType(draft).length > 0}
                         onChange={e => setPdfFills(fills => ({ ...fills, [draft.id]: { ...fills[draft.id], confirmed: e.target.checked } }))}
                       />
                       I have checked these boxes against my W-2
                     </label>
-                    {unread(draft).length > 0 && <p>First fill in box {unread(draft).map(b => b.box).join(', ')}. Enter 0 if it is empty on your W-2.</p>}
+                    {toType(draft).length > 0 && <p>First fill in {toType(draft).join(', ')}. Enter 0 if it is empty on your W-2.</p>}
                   </div>
                 )}
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -523,7 +569,7 @@ const TaxEstimator: React.FC = () => {
             status={status}
             w2s={drafts.map((d, i) => ({ id: d.id, owner: d.owner, name: `W-2 #${i + 1}${d.employer.trim() ? ` (${d.employer.trim()})` : ''}` })).filter(d => joint || d.owner === 'taxpayer')}
             draft={tipsOvertime}
-            onChange={setTipsOvertime}
+            onChange={changeTipsOvertime}
             amounts={{ tips: estimate.ok ? estimate.detail.tips?.deduction ?? 0 : 0, overtime: estimate.ok ? estimate.detail.overtime?.deduction ?? 0 : 0 }}
           />
 

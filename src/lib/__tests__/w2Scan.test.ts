@@ -6,7 +6,7 @@ import { createWorker } from 'tesseract.js'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { isSideways, eraseLines, quarterTurn, tiltOf, straighten, toBmp, toGray, type GrayImage } from '../tax/w2Image'
 import { LANGUAGE_PATH, recogniserFrom, type OcrWorker } from '../tax/w2Ocr'
-import { amountText, checkShares, labelled, readW2Picture, type Recognise, type Word } from '../tax/w2Scan'
+import { amountText, checkShares, labelled, lineThrough, readW2Picture, type Recognise, type Word } from '../tax/w2Scan'
 import type { W2BoxKey, W2BoxRead } from '../tax/w2Parse'
 
 const valuesOf = (r: Awaited<ReturnType<typeof readW2Picture>>) => {
@@ -38,7 +38,9 @@ describe('real pictures through the real recogniser', () => {
       wages: 28_985, federalWithheld: 5_293.18, socialSecurityWages: 28_985, socialSecurityWithheld: 1_797.07, medicareWages: 28_985, medicareWithheld: 420.28,
     })
     expect(r).toMatchObject({ year: 2025, employer: 'Harbor Logistics LLC' })
-    expect(Object.keys(r.snippets!)).toHaveLength(6)
+    // Printed as 52-1234567 in box b; box 7 is empty.
+    expect(r).toMatchObject({ ein: '52-1234567', pay: {}, payUnread: [] })
+    expect(Object.keys(r.snippets!)).toHaveLength(7)
     // The Social Security number on the form is 123-45-6789.
     expect(JSON.stringify({ ...r, snippets: null })).not.toContain('6789')
   }, 60_000)
@@ -48,6 +50,41 @@ describe('real pictures through the real recogniser', () => {
       wages: 100_907.51, federalWithheld: 16_412.99, socialSecurityWages: 109_840.73, socialSecurityWithheld: 6_810.13, medicareWages: 109_840.73, medicareWithheld: 1_592.69,
     })
   }, 90_000)
+})
+
+describe('the 2026 form in a picture', () => {
+  let worker: Awaited<ReturnType<typeof createWorker>>
+  beforeAll(async () => {
+    worker = await createWorker('eng', 1, { langPath: path.resolve('node_modules/@tesseract.js-data/eng/4.0.0_best_int'), cacheMethod: 'none' })
+  }, 30_000)
+  afterAll(async () => { await worker.terminate() })
+  const read = async (name: string) => {
+    const image = await loadImage(path.resolve('src/lib/__tests__/fixtures/w2', name))
+    const canvas = createCanvas(image.width, image.height)
+    const context = canvas.getContext('2d')
+    context.drawImage(image, 0, 0)
+    const r = await readW2Picture(toGray(context.getImageData(0, 0, image.width, image.height).data, image.width, image.height), recogniserFrom(worker as unknown as OcrWorker, bmp => Buffer.from(bmp)))
+    if (!r.ok) throw new Error(r.reason)
+    return r
+  }
+
+  it('box 7, codes TP and TT, and the employer number', async () => {
+    const r = await read('tips2026.jpg')
+    expect(Object.fromEntries(Object.entries(r.pay).map(([k, b]) => [k, b!.value]))).toEqual({ socialSecurityTips: 3_461.33, codeTP: 3_461.33, codeTT: 4_707.16 })
+    expect([r.ein, r.payUnread]).toEqual(['15-8630031', []])
+    expect(Object.keys(r.snippets!)).toEqual(expect.arrayContaining(['socialSecurityTips', 'codeTP', 'ein']))
+  }, 60_000)
+
+  // Found while building this. The amounts are printed across the form's ruled
+  // lines; box 4 is 1,198.86 and used to be read, four times over, as 1,198.85.
+  it('leaves a box empty when a ruled line runs through its number', async () => {
+    const r = await read('overprinted.jpg')
+    const printed: Record<string, number> = {
+      wages: 19_336.48, federalWithheld: 1_019.57, socialSecurityWages: 9_668.24, socialSecurityWithheld: 1_198.86, medicareWages: 19_336.48, medicareWithheld: 280.38,
+    }
+    for (const [key, box] of Object.entries(r.boxes)) expect([key, box!.value]).toEqual([key, printed[key]])
+    expect(r.boxes.socialSecurityWithheld).toBeUndefined()
+  }, 60_000)
 })
 
 describe('when the recogniser is wrong', () => {
@@ -135,10 +172,31 @@ describe('the pieces', () => {
     expect(boxes.medicareWages.confidence).toBe('agreed')
   })
 
+  it('box 4 is checked against boxes 3 and 7 together', () => {
+    const box = (value: number): W2BoxRead => ({ value, confidence: 'agreed', seen: [], at: { x: 0, y: 0, right: 0, height: 0, page: 1 } })
+    // (30,000 + 10,000) x 6.2% = 2,480
+    const flagged = (tips: number) => {
+      const notes: string[] = []
+      checkShares({ socialSecurityWages: box(30_000), socialSecurityWithheld: box(2_480) }, notes, tips)
+      return notes.length
+    }
+    expect([flagged(10_000), flagged(0), flagged(5_000)]).toEqual([0, 1, 1])
+  })
+
+  it('knows print that a ruled line ran through', () => {
+    const image: GrayImage = { width: 700, height: 100, data: new Uint8Array(70_000).fill(255) }
+    const paint = (x0: number, x1: number, y0: number, y1: number) => { for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) image.data[y * 700 + x] = 0 }
+    for (let x = 200; x < 300; x += 20) paint(x, x + 10, 40, 60)
+    paint(248, 250, 0, 100)
+    const lineless = eraseLines(image)
+    const at = (left: number, right: number) => ({ left, right, top: 40, bottom: 60 })
+    expect([lineThrough(at(200, 290), image, lineless), lineThrough(at(200, 240), image, lineless)]).toEqual([true, false])
+  })
+
   it.each([
     ['1 Wages, tips, other compensation', 'wages'], ['Wages. tips, othor compensatlon', 'wages'], ['3 Social security wages', 'socialSecurityWages'],
     ['4 Soclal securlty tax withheld', 'socialSecurityWithheld'], ['6 Medicare tax withheld', 'medicareWithheld'],
-    ['7 Social security tips', null], ['8 Allocated tips', null], ['16 State wages, tips, etc.', null], ['18 Local wages, tips, etc.', null], ["a Employee's social security number", null],
+    ['7 Social security tips', 'socialSecurityTips'], ['7 Soclal security tlps', 'socialSecurityTips'], ['b Employer identification number (EIN)', 'ein'], ["15 State Employer's state ID number", null], ['8 Allocated tips', null], ['16 State wages, tips, etc.', null], ['18 Local wages, tips, etc.', null], ["a Employee's social security number", null],
   ])('label %s -> %s', (text, key) => { expect(labelled(text)).toBe(key) })
 
   it.each([

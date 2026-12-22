@@ -99,3 +99,9 @@ export function claimLines(received: number, agi: number, joint: boolean, rule: 
   const reduction = thousands * rule.perThousand * 100;
   return { received, capped, threshold, over, thousands, reduction, deduction: Math.max(0, capped - reduction) };
 }
+
+/** An employer identification number as the form prints it, or null. */
+export const einOf = (value: string | undefined): string | null => {
+  const match = /^\s*(\d{2})[-\s]?(\d{7})\s*$/.exec(value ?? '');
+  return match ? `${match[1]}-${match[2]}` : null;
+};

@@ -7,16 +7,21 @@ const repository = require('./taxDocuments.repository');
  *
  * - The whole document is encrypted before it is stored, and refused when
  *   encryption is not configured (never stored in the clear).
- * - Only the six box amounts, the employer's name and whose W-2 it is are
- *   accepted. Anything else - a Social Security number above all - is refused
+ * - Only the box amounts (1-7, and box 12 codes TP and TT), the employer's
+ *   name and number, and whose W-2 it is are accepted. Anything else - a Social Security number above all - is refused
  *   rather than quietly stored: the estimate does not need it, so we hold none.
  * - Saving and reading need two-factor sign-in (checked in the route).
  */
 
 const BOXES = ['wages', 'federalWithheld', 'socialSecurityWages', 'socialSecurityWithheld', 'medicareWages', 'medicareWithheld'];
-const ALLOWED = new Set([...BOXES, 'employer', 'owner']);
+/** Boxes most W-2s do not have; stored only when they do. */
+const OPTIONAL_BOXES = ['socialSecurityTips', 'codeTP', 'codeTT'];
+const ALLOWED = new Set([...BOXES, ...OPTIONAL_BOXES, 'ein', 'employer', 'owner']);
 const MAX_DOCUMENTS = 50;
 const MAX_AMOUNT = 1_000_000_000;
+
+/** An employer number is 12-3456789. A Social Security number, 123-45-6789, never fits. */
+const EIN = /^\d{2}-\d{7}$/;
 
 const invalid = (message) => new ApiError(400, 'VALIDATION_ERROR', message);
 
@@ -27,10 +32,10 @@ function validateW2(w2) {
     throw invalid(`Only the W-2 box amounts, employer and owner can be saved; not: ${unknown.join(', ')}.`);
   }
   const clean = {};
-  for (const box of BOXES) {
+  for (const box of [...BOXES, ...OPTIONAL_BOXES]) {
     const value = w2[box];
     if (value === undefined || value === null || value === '') {
-      clean[box] = 0;
+      if (BOXES.includes(box)) clean[box] = 0;
       continue;
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_AMOUNT) {
@@ -38,6 +43,11 @@ function validateW2(w2) {
     }
     // Whole cents, so a saved W-2 reads back to exactly what was entered.
     clean[box] = Math.round(value * 100) / 100;
+  }
+  if (w2.ein !== undefined && w2.ein !== null && w2.ein !== '') {
+    // The value is not repeated: it may be a number we must not keep.
+    if (typeof w2.ein !== 'string' || !EIN.test(w2.ein)) throw invalid('ein must be an employer identification number such as 12-3456789.');
+    clean.ein = w2.ein;
   }
   if (w2.employer !== undefined && w2.employer !== null) {
     if (typeof w2.employer !== 'string' || w2.employer.length > 200) throw invalid('employer must be text of at most 200 characters.');

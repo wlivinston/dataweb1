@@ -177,4 +177,76 @@ describe('reading a W-2 PDF', () => {
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.reason).toContain('does not look like a W-2')
   })
+
+  // The IRS's 2026 layout: boxes 7 to 12 in 24pt rows, codes left of their amounts.
+  interface Form { box6?: string; box7?: string; box8?: string; box10?: string; codes?: Array<[string, string]>; ein?: string }
+  const draw2026 = (doc: jsPDF, top: number, f: Form) => {
+    const label = (text: string, x: number, y: number) => { doc.setFontSize(6); doc.text(text, x, top + y) }
+    const value = (text: string | undefined, x: number, y: number) => { if (text) { doc.setFontSize(9); doc.text(text, x, top + y) } }
+    label("a Employee's social security number", 157, 0); value('123-45-6789', 160, 11)
+    label('b Employer identification number (EIN)', 42, 24); value(f.ein ?? '52-1234567', 42, 35)
+    label("c Employer's name, address, and ZIP code", 42, 48); value('Blue Diner Inc', 42, 59)
+    label('1 Wages, tips, other compensation', 338, 24); value('60,000.00', 340, 35)
+    label('2 Federal income tax withheld', 461, 24); value('6,000.00', 463, 35)
+    label('3 Social security wages', 338, 48); value('50,000.00', 340, 59)
+    label('4 Social security tax withheld', 461, 48); value('3,720.00', 463, 59)
+    label('5 Medicare wages and tips', 338, 72); value('60,000.00', 340, 83)
+    label('6 Medicare tax withheld', 461, 72); value('box6' in f ? f.box6 : '870.00', 463, 83)
+    label('7 Social security tips', 338, 96); value(f.box7, 340, 107)
+    label('8 Allocated tips', 461, 96); value(f.box8, 463, 107)
+    label('10 Dependent care benefits', 461, 120); value(f.box10, 463, 131)
+    ;['12a See instructions for box 12', '12b', '12c', '12d'].forEach((text, i) => {
+      label(text, 457, 144 + i * 24)
+      value(f.codes?.[i]?.[0], 465, 155 + i * 24); value(f.codes?.[i]?.[1], 493, 155 + i * 24)
+    })
+    label("15 State Employer's state ID number", 38, 252); value('MD', 38, 263); value('99-7654321', 68, 263)
+    doc.setFontSize(8); doc.text('Form W-2 Wage and Tax Statement', 57, top + 290); doc.setFontSize(20); doc.text('2026', 250, top + 292)
+  }
+  const read2026 = async (...copies: Form[]) => {
+    const doc = new jsPDF({ unit: 'pt', format: 'letter' })
+    copies.forEach((f, i) => draw2026(doc, 40 + i * 370, f))
+    const r = await read(doc)
+    if (!r.ok) throw new Error(r.reason)
+    return r
+  }
+  const payOfRead = (r: Awaited<ReturnType<typeof read2026>>) => Object.fromEntries(Object.entries(r.pay).map(([k, b]) => [k, b!.value]))
+
+  it('box 7, codes TP and TT, and the employer number, on both copies', async () => {
+    const f: Form = { box7: '10,000.00', codes: [['D', '1,200.00'], ['TT', '2,345.67'], ['TP', '9,800.00'], ['DD', '7,000.00']] }
+    const r = await read2026(f, f)
+    expect(payOfRead(r)).toEqual({ socialSecurityTips: 10_000, codeTP: 9_800, codeTT: 2_345.67 })
+    expect(r.pay.codeTP?.confidence).toBe('agreed')
+    // Box b, not the state number in box 15 or the Social Security number in box a.
+    expect([r.ein, r.year, r.payUnread, r.notes]).toEqual(['52-1234567', 2026, [], []])
+    expect(JSON.stringify(r)).not.toContain('6789')
+  })
+
+  it('a W-2 without them has none, and says nothing about it', async () => {
+    const r = await read2026({ box8: '75.00', box10: '5,000.00', codes: [['D', '1,200.00'], ['DD', '7,000.00']] })
+    expect([payOfRead(r), r.payUnread, r.notes]).toEqual([{}, [], []])
+  })
+
+  it('an empty box is not given the amount of the box below it', async () => {
+    const r = await read2026({ box6: undefined, box8: '75.00' })
+    expect(r.boxes.medicareWithheld).toBeUndefined()
+  })
+
+  it('copies that disagree, and a code with no amount, are left to be typed', async () => {
+    const r = await read2026({ box7: '10,000.00', codes: [['TP', '9,800.00'], ['TT', '']], ein: '52-1234567' }, { box7: '1,000.00', codes: [['TP', '9,300.00']], ein: '52-1234568' })
+    expect(payOfRead(r)).toEqual({})
+    expect(r.payUnread).toEqual(['socialSecurityTips', 'codeTP', 'codeTT'])
+    expect(r.notes).toHaveLength(3)
+    expect(r.ein).toBeNull()
+  })
+
+  it('a code and its amount in one piece of text, but only in box 12', async () => {
+    const doc = new jsPDF({ unit: 'pt', format: 'letter' })
+    doc.setFontSize(9); doc.text('2026 W-2 Wage and Tax Statement', 40, 40)
+    doc.text(LABEL.wages, 40, 80); doc.text('60,000.00', 300, 80)
+    doc.text('12a', 40, 100); doc.text('TP 4,000.00', 70, 100)
+    doc.text('TT 900.00', 40, 400)
+    const r = await read(doc)
+    if (!r.ok) throw new Error(r.reason)
+    expect(Object.fromEntries(Object.entries(r.pay).map(([k, b]) => [k, b!.value]))).toEqual({ codeTP: 4_000 })
+  })
 })
