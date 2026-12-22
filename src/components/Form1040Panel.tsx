@@ -4,9 +4,9 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import type { TaxInput } from '@/lib/tax/federalEstimate'
+import { estimateFederalTax, type TaxInput } from '@/lib/tax/federalEstimate'
 import {
-  buildReturn, emptyFilingDetails, type DependentDetails, type FilingDetails, type PersonDetails,
+  buildReturn, emptyDependent, emptyFilingDetails, type DependentDetails, type FilingDetails, type PersonDetails,
 } from '@/lib/tax/form1040'
 
 interface FieldProps {
@@ -45,8 +45,6 @@ const Tick: React.FC<{ checked: boolean; onChange: (checked: boolean) => void; c
   </label>
 )
 
-const emptyDependent = (kind: 'child' | 'other'): DependentDetails => ({ kind, firstName: '', lastName: '', ssn: '', relationship: '', livedWithYou: false })
-
 /**
  * Fill in the official Form 1040 and its schedules, to print, sign and mail.
  *
@@ -76,6 +74,11 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
       ...Array.from({ length: Math.min(input.otherDependents, 20) }, (_, i) => others[i] ?? emptyDependent('other')),
     ]
   }, [entered, input.qualifyingChildren, input.otherDependents])
+
+  const claimsEic = useMemo(() => {
+    const estimate = estimateFederalTax({ ...input, wholeDollars: true })
+    return { any: estimate.ok && estimate.detail.eic > 0, withChildren: estimate.ok && estimate.detail.eic > 0 && estimate.detail.eicChildren > 0 }
+  }, [input])
 
   const result = useMemo(() => buildReturn(input, { ...details, dependents }), [input, details, dependents])
 
@@ -171,6 +174,17 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
                       <Field id={`f-dep${i}-rel`} label="Relationship" placeholder="Son, daughter, parent" value={p.relationship} onChange={v => setDependent(i, { relationship: v })} />
                     </div>
                     <Tick checked={p.livedWithYou} onChange={v => setDependent(i, { livedWithYou: v })}>Lived with me in the U.S. for more than half of {input.year}</Tick>
+                    {claimsEic.withChildren && (
+                      <div className="space-y-2 border-t pt-2">
+                        <p className="text-xs text-gray-500">For the earned income credit (Schedule EIC)</p>
+                        <div className="grid gap-3 sm:grid-cols-4">
+                          <Field id={`f-dep${i}-born`} label="Year of birth" placeholder="2015" value={p.birthYear} onChange={v => setDependent(i, { birthYear: v.replace(/\D/g, '').slice(0, 4) })} />
+                          {p.livedWithYou && <Field id={`f-dep${i}-months`} label="Months lived with you (7-12)" value={p.months} onChange={v => setDependent(i, { months: v.replace(/\D/g, '').slice(0, 2) })} />}
+                        </div>
+                        <Tick checked={p.student} onChange={v => setDependent(i, { student: v })}>Full-time student during any part of 5 months of {input.year}</Tick>
+                        <Tick checked={p.disabled} onChange={v => setDependent(i, { disabled: v })}>Permanently and totally disabled</Tick>
+                      </div>
+                    )}
                   </div>
                 ))}
               </fieldset>
@@ -179,7 +193,17 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
               <Field id="f-qualifying" label="Name of the qualifying child who is not your dependent" value={details.qualifyingPersonName} onChange={v => set('qualifyingPersonName', v)} />
             )}
 
+            {input.filingStatus === 'head_of_household' && (
+              <Tick checked={details.marriedLivingApart} onChange={v => set('marriedLivingApart', v)}>
+                I am married, but lived apart from my spouse for the last 6 months of {input.year} (or we are legally separated and lived apart at the end of the year)
+              </Tick>
+            )}
+
             <div className="space-y-3">
+              {claimsEic.any && (
+                <YesNo name="eic-denied" value={details.eicDeniedBefore} onChange={v => set('eicDeniedBefore', v)}
+                  legend="Has the IRS ever reduced or denied an earned income credit you claimed (other than for a math or clerical error)?" />
+              )}
               <YesNo name="digital" value={details.digitalAssets} onChange={v => set('digitalAssets', v)}
                 legend={`At any time during ${input.year}, did you receive, sell, exchange or otherwise dispose of a digital asset (such as cryptocurrency)?`} />
               {input.year >= 2026 && (
@@ -210,11 +234,6 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
               <Tick checked={details.confirmations.onlyW2Income} onChange={v => confirm('onlyW2Income', v)}>
                 These W-2s are all the income I{joint ? ' and my spouse' : ''} had in {input.year}. I had no interest, dividends, self-employment or other income, made no estimated tax payments, and am taking the standard deduction.
               </Tick>
-              {!separate && (
-                <Tick checked={details.confirmations.eicChecked} onChange={v => confirm('eicChecked', v)}>
-                  I have checked whether I qualify for the earned income credit at <a className="underline" href="https://www.irs.gov/eitc" target="_blank" rel="noreferrer">irs.gov/eitc</a>. This form does not claim it.
-                </Tick>
-              )}
               {separate && <Tick checked={details.confirmations.spouseNotItemizing} onChange={v => confirm('spouseNotItemizing', v)}>My spouse is not itemizing deductions on their own return.</Tick>}
             </fieldset>
 
@@ -234,6 +253,7 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
                 <ol className="list-decimal pl-5 space-y-0.5">
                   <li>Check every line against your W-2s. You are responsible for what you sign.</li>
                   <li>Print it, and sign and date page 2{joint ? ' (both of you)' : ''}. Unsigned returns are sent back.</li>
+                  {claimsEic.any && <li>Refunds with the earned income credit are not sent before mid-February.</li>}
                   <li>Attach a copy of each W-2 to the front.</li>
                   <li>Mail it to the address for your state at <a className="underline" href="https://www.irs.gov/filing/where-to-file-paper-tax-returns-with-or-without-a-payment" target="_blank" rel="noreferrer">irs.gov (where to file)</a>. If you owe, you can pay at <a className="underline" href="https://www.irs.gov/payments" target="_blank" rel="noreferrer">irs.gov/payments</a>.</li>
                 </ol>

@@ -211,7 +211,16 @@ never a second calculation. **Line numbers move between years** (Form 8959's tot
 each PDF's hash, that every mapped box sits beside its printed line number, and what is printed
 inside every box. `buildReturn` refuses with reasons when a line would be wrong or missing. Names,
 SSNs and bank details stay in component state: never send or store them. The 2026 refundable child
-credit is refused until the IRS publishes Schedule 3-A in final form (only a draft on 2026-12-22).
+credit and earned income credit are refused until the IRS publishes Schedule 3-A in final form (only a draft on 2026-12-22).
+
+**Earned income credit** (`lib/tax/earnedIncomeCredit.ts`, `EarnedIncomeQuestions.tsx`): who may claim
+follows the line 27a instructions as yes/no questions, and an unanswered one leaves the credit **out**
+(a wrong claim can bar someone for 2-10 years). The amount is the printed EIC Table: the formula at the
+row's midpoint, except that a row containing the peak or the start of the phase-out shows the maximum and
+the last row ends at the income limit; `taxEic.test.ts` checks every cell parsed from the table
+(`fixtures/irsEicTable.json`) and its footnotes. It feeds Schedule 8812 Part II-B (three or more
+children). Separate returns are not worked out; 2026 forms claiming it are refused until Schedule 3-A is final.
+
 `fixtures/irsTaxTable.json` is Publication 1040's printed Tax Table; the engine matches every cell.
 
 ### Upload path

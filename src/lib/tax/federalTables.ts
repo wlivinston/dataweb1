@@ -11,6 +11,8 @@ export type FilingStatus = 'single' | 'married_joint' | 'married_separate' | 'he
 /** Upper limit of each bracket (the last is Infinity), for rates 10..37%. */
 export type Brackets = readonly [number, number, number, number, number, number, number];
 
+export type ByChildren = readonly [number, number, number, number];
+
 export const RATES = [0.1, 0.12, 0.22, 0.24, 0.32, 0.35, 0.37] as const;
 
 export interface FederalYear {
@@ -25,8 +27,16 @@ export interface FederalYear {
   childTaxCredit: { perChild: number; refundablePerChild: number; otherDependent: number; phaseOutStart: { joint: number; other: number } };
   /** Social Security (OASDI) wage base. */
   socialSecurityWageBase: number;
-  /** Earned income credit: income at which it runs out, by qualifying children (0, 1, 2, 3+). */
-  eicIncomeLimit: { joint: readonly [number, number, number, number]; other: readonly [number, number, number, number] };
+  /** Earned income credit, for 0, 1, 2 and 3 or more qualifying children. */
+  earnedIncomeCredit: {
+    maximum: ByChildren;
+    /** Earned income at which the credit reaches its maximum. */
+    earnedAmount: ByChildren;
+    /** Income at which it starts to fall. */
+    phaseOutStart: { joint: ByChildren; other: ByChildren };
+    /** Income at which nothing is left. */
+    incomeLimit: { joint: ByChildren; other: ByChildren };
+  };
   sources: string[];
 }
 
@@ -47,7 +57,12 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
     seniorDeduction: { perPerson: 6_000, phaseOutStart: { joint: 150_000, other: 75_000 }, phaseOutRate: 0.06 },
     childTaxCredit: { perChild: 2_200, refundablePerChild: 1_700, otherDependent: 500, phaseOutStart: { joint: 400_000, other: 200_000 } },
     socialSecurityWageBase: 176_100,
-    eicIncomeLimit: { joint: [26_214, 57_554, 64_430, 68_675], other: [19_104, 50_434, 57_310, 61_555] },
+    earnedIncomeCredit: {
+      maximum: [649, 4_328, 7_152, 8_046],
+      earnedAmount: [8_490, 12_730, 17_880, 17_880],
+      phaseOutStart: { joint: [17_730, 30_470, 30_470, 30_470], other: [10_620, 23_350, 23_350, 23_350] },
+      incomeLimit: { joint: [26_214, 57_554, 64_430, 68_675], other: [19_104, 50_434, 57_310, 61_555] },
+    },
     sources: [
       'Brackets: Rev. Proc. 2024-40; IRS "Federal income tax rates and brackets"',
       'Standard deduction: IRS "How to update withholding to account for tax law changes for 2025"; Pub. 554 (2025)',
@@ -55,7 +70,7 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
       'Senior deduction: IRS newsroom "Check your eligibility for the new enhanced deduction for seniors"; Schedule 1-A lines 33-35',
       'Child tax credit: IRS "Tax credits for individuals" (2025: $2,200, up to $1,700 refundable)',
       'Social Security wage base: SSA Contribution and Benefit Base ($176,100)',
-      'Tax Table and earned income credit limits: Publication 1040 (2025)',
+      'Tax Table and Earned Income Credit Table: Publication 1040 (2025); who may claim: Form 1040 instructions (2025), line 27a',
     ],
   },
   2026: {
@@ -71,12 +86,17 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
     seniorDeduction: { perPerson: 6_000, phaseOutStart: { joint: 150_000, other: 75_000 }, phaseOutRate: 0.06 },
     childTaxCredit: { perChild: 2_200, refundablePerChild: 1_700, otherDependent: 500, phaseOutStart: { joint: 400_000, other: 200_000 } },
     socialSecurityWageBase: 184_500,
-    eicIncomeLimit: { joint: [26_820, 58_863, 65_899, 70_244], other: [19_540, 51_593, 58_629, 62_974] },
+    earnedIncomeCredit: {
+      maximum: [664, 4_427, 7_316, 8_231],
+      earnedAmount: [8_680, 13_020, 18_290, 18_290],
+      phaseOutStart: { joint: [18_140, 31_160, 31_160, 31_160], other: [10_860, 23_890, 23_890, 23_890] },
+      incomeLimit: { joint: [26_820, 58_863, 65_899, 70_244], other: [19_540, 51_593, 58_629, 62_974] },
+    },
     sources: [
       'Brackets, standard deduction, additional standard deduction, child tax credit: Rev. Proc. 2025-32; Pub. 505 (2026) Schedules X-Z',
       'Senior deduction (2025-2028): IRS newsroom; Schedule 1-A',
       'Social Security wage base: SSA Contribution and Benefit Base ($184,500)',
-      'Tax Table and earned income credit limits: Publication 1040 (2026)',
+      'Tax Table and Earned Income Credit Table: Publication 1040 (2026); who may claim: Publication 596 (2026)',
     ],
   },
 };

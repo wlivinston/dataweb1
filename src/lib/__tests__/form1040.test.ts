@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { incomeTaxCents, type TaxInput, type W2 } from '../tax/federalEstimate'
 import { FEDERAL_YEARS } from '../tax/federalTables'
+import { type EicAnswers } from '../tax/earnedIncomeCredit'
 import { buildReturn, emptyFilingDetails, routingValid, ssnProblem, type DependentDetails, type FilingDetails, type FormId } from '../tax/form1040'
 import { fillReturn } from '../tax/formPdf'
 import formFields from '../tax/formFields.json'
@@ -72,7 +73,7 @@ const input = (over: Partial<TaxInput>): TaxInput => ({
   qualifyingChildren: 0, otherDependents: 0, canBeClaimedAsDependent: false, w2s: [], ...over,
 })
 const child = (n: number, over: Partial<DependentDetails> = {}): DependentDetails => ({
-  kind: 'child', firstName: `Kid${n}`, lastName: 'Mensah', ssn: `40${n}-22-333${n}`, relationship: 'Son', livedWithYou: true, ...over,
+  kind: 'child', firstName: `Kid${n}`, lastName: 'Mensah', ssn: `40${n}-22-333${n}`, relationship: 'Son', livedWithYou: true, birthYear: '2015', student: false, disabled: false, months: '12', ...over,
 })
 const details = (over: Partial<FilingDetails> = {}): FilingDetails => ({
   ...emptyFilingDetails(),
@@ -80,8 +81,13 @@ const details = (over: Partial<FilingDetails> = {}): FilingDetails => ({
   spouse: { firstName: 'Kofi', lastName: 'Mensah', ssn: '234-56-7890', occupation: 'Nurse' },
   street: '12 Main St', city: 'Bowie', state: 'md', zip: '20715', digitalAssets: 'no', mainHomeInUs: true,
   workAuthorised: { you: 'yes', spouse: 'yes' },
-  confirmations: { onlyW2Income: true, eicChecked: true, spouseNotItemizing: true },
+  eicDeniedBefore: 'no',
+  confirmations: { onlyW2Income: true, spouseNotItemizing: true },
   ...over,
+})
+/** Every EIC question answered so that it can be claimed. */
+const eic = (qualifyingChildren: number, over: Partial<EicAnswers> = {}): EicAnswers => ({
+  qualifyingChildren, validSsns: 'yes', residentAllYear: 'yes', anothersQualifyingChild: 'no', age25to64: 'yes', mainHomeInUs: 'yes', ...over,
 })
 const built = (i: TaxInput, d: FilingDetails) => {
   const r = buildReturn(i, d)
@@ -116,13 +122,50 @@ describe('whole returns, worked by hand', () => {
   })
 
   // 2025 head of household, one child, wages 20,000, withheld 300:
-  //   taxable 0; credit 2,200 unused; min(2,200, 1,700, 15% x 17,500 = 2,625) = 1,700
-  //   payments 300 + 1,700 = 2,000, all refunded
-  it('2025 refundable child credit: Schedule 8812 Part II', () => {
-    const r = built(input({ filingStatus: 'head_of_household', qualifyingChildren: 1, w2s: [w2(20_000, 300)] }), details({ dependents: [child(1)] }))
-    expect(formOf(r, 'f1040')!.lines).toMatchObject({ '15': 0, '16': 0, '24': 0, '28': 1_700, '32': 1_700, '33': 2_000, '34': 2_000 })
+  //   taxable 0; child credit 2,200 unused; min(2,200, 1,700, 15% x 17,500 = 2,625) = 1,700
+  //   earned income credit: 20,000 is between 12,730 and 23,350, so the maximum, 4,328
+  //   payments 300 + 4,328 + 1,700 = 6,328, all refunded
+  it('2025 one child: earned income credit, Schedule EIC, and Schedule 8812 Part II', () => {
+    const r = built(input({ filingStatus: 'head_of_household', qualifyingChildren: 1, eic: eic(1), w2s: [w2(20_000, 300)] }), details({ dependents: [child(1)] }))
+    expect(r.forms.map(f => f.id)).toEqual(['f1040', 'f1040sei', 'f1040s8'])
+    expect(formOf(r, 'f1040')!.lines).toMatchObject({ '15': 0, '16': 0, '24': 0, '27a': 4_328, '28': 1_700, '32': 6_028, '33': 6_328, '34': 6_328 })
     expect(formOf(r, 'f1040s8')!.lines).toMatchObject({ '14': 0, '16a': 2_200, '16b': 1_700, '17': 1_700, '18a': 20_000, '19': 17_500, '20': 2_625, '27': 1_700 })
+    expect(formOf(r, 'f1040s8')!.lines['21']).toBeUndefined()
     expect(formOf(r, 'f1040s8')!.checks).toEqual(['line12Yes', 'line19Yes', 'line16bNo'])
+    expect(formOf(r, 'f1040sei')!.text).toMatchObject({ name1: 'Kid1 Mensah', ssn1: '401-22-3331', year11: '2', year12: '0', year13: '1', year14: '5', rel1: 'Son', months1: '12' })
+    // Under 19: lines 4a and 4b are skipped.
+    expect(formOf(r, 'f1040sei')!.checks).toEqual([])
+  })
+
+  // 2025 joint, wages 40,000, withheld 1,000; a child under 17 and a student of 20.
+  //   taxable 8,500; row midpoint 8,525 x 10% = 852.50 -> 853
+  //   child credits 2,200 + 500 = 2,700; 853 used; refundable min(1,847, 1,700, 5,625) = 1,700
+  //   EIC, 2 children, row midpoint 40,025: 7,152 - 21.06% x 9,555 = 5,139.72 -> 5,140
+  //   payments 1,000 + 5,140 + 1,700 = 7,840, all refunded
+  it('2025 a student over 18 counts for the earned income credit', () => {
+    const student = child(2, { kind: 'other', birthYear: '2005', student: true, months: '7' })
+    const r = built(input({ filingStatus: 'married_joint', spouse: { age65OrOlder: false, blind: false }, qualifyingChildren: 1, otherDependents: 1, eic: eic(2), w2s: [w2(40_000, 1_000)] }), details({ dependents: [child(1), student] }))
+    expect(formOf(r, 'f1040')!.lines).toMatchObject({ '16': 853, '19': 853, '24': 0, '27a': 5_140, '28': 1_700, '33': 7_840, '34': 7_840 })
+    expect(formOf(r, 'f1040')!.checks).toContain('depStudent2')
+    expect(formOf(r, 'f1040sei')!.checks).toEqual(['studentYes2'])
+    expect(formOf(r, 'f1040sei')!.text).toMatchObject({ months2: '7', year24: '5' })
+  })
+
+  // Schedule 8812 Part II-B, 2025, three children.
+  //   wages 12,000, EIC claimed: 45% x 12,025 = 5,411.25 -> 5,411
+  //     line 20 = 15% x 9,500 = 1,425; line 21 = 744 + 174 = 918; line 24 = 5,411; line 25 = 0; line 27 = 1,425
+  //   wages 4,000, not entitled to the EIC:
+  //     line 20 = 15% x 1,500 = 225; line 21 = 248 + 58 = 306; line 25 = 306; line 27 = 306
+  it('2025 three children: Schedule 8812 Part II-B', () => {
+    const kids = details({ dependents: [child(1), child(2), child(3)] })
+    const three = (wages: number, answers: EicAnswers) => built(input({ filingStatus: 'head_of_household', qualifyingChildren: 3, eic: answers, w2s: [w2(wages, 0)] }), kids)
+    const withEic = three(12_000, eic(3))
+    expect(formOf(withEic, 'f1040')!.lines).toMatchObject({ '27a': 5_411, '28': 1_425 })
+    expect(formOf(withEic, 'f1040s8')!.lines).toMatchObject({ '20': 1_425, '21': 918, '23': 918, '24': 5_411, '25': 0, '26': 1_425, '27': 1_425 })
+    const without = three(4_000, eic(3, { anothersQualifyingChild: 'yes' }))
+    expect(formOf(without, 'f1040')!.lines['27a']).toBeUndefined()
+    expect(formOf(without, 'f1040')!.checks).toContain('noEic')
+    expect(formOf(without, 'f1040s8')!.lines).toMatchObject({ '20': 225, '21': 306, '24': 0, '25': 306, '26': 306, '27': 306 })
   })
 
   // 2026 single, two employers (case D of taxFederal.test.ts):
@@ -176,11 +219,11 @@ describe('whole returns, worked by hand', () => {
   it('the arithmetic printed on the 1040 always adds up', () => {
     for (let wages = 1_000.37; wages < 420_000; wages += 7_313.41) {
       for (const year of [2025, 2026]) {
-        const r = built(input({ year, w2s: [w2(wages, wages * 0.11), w2(wages / 3, 500.55)] }), details())
+        const r = built(input({ year, eic: eic(0, { age25to64: year === 2025 ? 'yes' : 'no' }), w2s: [w2(wages, wages * 0.11), w2(wages / 3, 500.55)] }), details())
         const l = formOf(r, 'f1040')!.lines
         expect(l['15']).toBe(Math.max(0, l['11b'] - l['14']))
         expect(l[year === 2025 ? '24' : '24a']).toBe(l['22'] + (l['23'] ?? 0))
-        expect(l['33']).toBe(l['25a'] + (l['25c'] ?? 0) + (l['31'] ?? 0))
+        expect(l['33']).toBe(l['25a'] + (l['25c'] ?? 0) + (l['27a'] ?? 0) + (l['31'] ?? 0))
         expect((l['34'] ?? 0) - (l['37'] ?? 0)).toBe(l['33'] - l[year === 2025 ? '24' : '24a'])
       }
     }
@@ -188,42 +231,48 @@ describe('whole returns, worked by hand', () => {
 })
 
 describe('the filled PDF', () => {
-  /** What is printed inside each filled box, for the 1040 at the front of the PDF. */
-  const printedIn = async (r: ReturnType<typeof built>, pdf: Uint8Array) => {
-    const words = await textOf(pdf.slice())
-    const form = await open(official(r.year, 'f1040'))
+  /** What is printed inside each box of one form, which starts at `first` in the PDF. */
+  const printedIn = async (words: Item[], form: Awaited<ReturnType<typeof open>>, first: number) => {
     const inside = new Map<string, string>()
     for (let page = 1; page <= form.numPages; page++) {
       for (const a of await (await form.getPage(page)).getAnnotations()) {
         if (!a.fieldName) continue
         const [x1, y1, x2, y2] = a.rect
         inside.set(a.fieldName, words
-          .filter(w => w.page === page && w.x >= x1 - 1 && w.x < x2 && w.y >= y1 - 1 && w.y < y2)
+          .filter(w => w.page === first + page - 1 && w.x >= x1 - 1 && w.x < x2 && w.y >= y1 - 1 && w.y < y2)
           .sort((p, q) => p.x - q.x).map(w => w.str).join('').replace(/\s/g, ''))
       }
     }
     return inside
   }
 
-  it.each([
-    ['2025 joint', JOINT, JOINT_DETAILS, 4],
-    ['2026 single, two employers', input({ year: 2026, w2s: [w2(150_000, 30_000), w2(100_000, 20_000)] }), details(), 6],
-  ])('%s: every value is printed inside its own box, and nothing anywhere else', async (_, i, d, pages) => {
+  const SENIOR = input({ filingStatus: 'married_joint', taxpayer: { age65OrOlder: true, blind: false }, spouse: { age65OrOlder: true, blind: true }, otherDependents: 1, w2s: [w2(150_000, 20_000), w2(120_000, 15_000, 'spouse')] })
+  it.each<[string, TaxInput, FilingDetails, FormId[]]>([
+    ['2025 joint', JOINT, JOINT_DETAILS, ['f1040', 'f1040s8']],
+    ['2025 seniors', SENIOR, details({ dependents: [child(1, { kind: 'other' })] }), ['f1040', 'f1040s2', 'f1040s8', 'f8959']],
+    ['2025 earned income credit, a disabled adult child', input({ filingStatus: 'head_of_household', qualifyingChildren: 3, otherDependents: 1, eic: eic(4), w2s: [w2(12_000, 0)] }),
+      details({ dependents: [child(1, { disabled: true }), child(2), child(3), child(4, { kind: 'other', birthYear: '1990', disabled: true })], marriedLivingApart: true }), ['f1040', 'f1040sei', 'f1040s8']],
+    ['2026 single, two employers', input({ year: 2026, w2s: [w2(150_000, 30_000), w2(100_000, 20_000)] }), details(), ['f1040', 'f1040s2', 'f1040s3', 'f8959']],
+    ['2026 not claiming the credit', input({ year: 2026, eic: eic(0, { mainHomeInUs: 'no' }), w2s: [w2(15_000, 100)] }), details(), ['f1040']],
+  ])('%s: on every form, each value is inside its own box and unused boxes are empty', async (_, i, d, ids) => {
     const r = built(i, d)
+    expect(r.forms.map(f => f.id)).toEqual(ids)
     const pdf = await fillReturn(r, async (year, id) => official(year, id))
-    const inside = await printedIn(r, pdf)
-    const map = (formFields as unknown as Record<string, Record<string, Record<'lines' | 'text' | 'checks', Record<string, string>>>>)[r.year].f1040
-    const form = formOf(r, 'f1040')!
-    for (const [line, name] of Object.entries(map.lines)) {
-      expect([line, inside.get(name)]).toEqual([line, form.lines[line] === undefined ? '' : form.lines[line].toLocaleString('en-US')])
+    const words = await textOf(pdf.slice())
+    let first = 1
+    for (const form of r.forms) {
+      const blank = await open(official(r.year, form.id))
+      const inside = await printedIn(words, blank, first)
+      first += blank.numPages
+      const map = (formFields as unknown as Record<string, Record<string, Record<'lines' | 'text' | 'checks', Record<string, string>>>>)[r.year][form.id]
+      const wrong: unknown[] = []
+      const check = (key: string, name: string, expected: string) => { if (inside.get(name) !== expected) wrong.push([form.id, key, inside.get(name), expected]) }
+      for (const [line, name] of Object.entries(map.lines)) check(line, name, form.lines[line] === undefined ? '' : form.lines[line].toLocaleString('en-US'))
+      for (const [key, name] of Object.entries(map.text)) check(key, name, (form.text[key] ?? '').replace(/\s/g, ''))
+      for (const [key, name] of Object.entries(map.checks)) check(key, name, form.checks.includes(key) ? 'X' : '')
+      expect(wrong).toEqual([])
     }
-    for (const [key, name] of Object.entries(map.text)) {
-      expect([key, inside.get(name)]).toEqual([key, (form.text[key] ?? '').replace(/\s/g, '')])
-    }
-    for (const [key, name] of Object.entries(map.checks)) {
-      expect([key, inside.get(name)]).toEqual([key, form.checks.includes(key) ? 'X' : ''])
-    }
-    expect((await open(pdf)).numPages).toBe(pages)
+    expect((await open(pdf)).numPages).toBe(first - 1)
   }, 30_000)
 })
 
@@ -238,12 +287,19 @@ describe('what it refuses, with the reason', () => {
     ['a child living elsewhere', JOINT, details({ dependents: [child(1), child(2, { livedWithYou: false })] }), 'Form 8332'],
     ['digital assets', ONE, details({ digitalAssets: 'yes' }), 'digital asset'],
     ['the digital question unanswered', ONE, details({ digitalAssets: '' }), 'Answer the digital assets'],
-    ['other income not ruled out', ONE, details({ confirmations: { onlyW2Income: false, eicChecked: true, spouseNotItemizing: true } }), 'all your income'],
-    ['possible EIC not checked', input({ w2s: [w2(15_000, 100)] }), details({ confirmations: { onlyW2Income: true, eicChecked: false, spouseNotItemizing: true } }), 'earned income credit'],
-    ['a separate return whose spouse may itemize', input({ filingStatus: 'married_separate', w2s: [w2(60_000, 6_000)] }), details({ confirmations: { onlyW2Income: true, eicChecked: true, spouseNotItemizing: false } }), 'itemizing'],
+    ['other income not ruled out', ONE, details({ confirmations: { onlyW2Income: false, spouseNotItemizing: true } }), 'all your income'],
+    ['the earned income credit questions unanswered', input({ w2s: [w2(15_000, 100)] }), details(), 'Answer its questions'],
+    ['a married head of household with no qualifying child', input({ filingStatus: 'head_of_household', otherDependents: 1, eic: eic(0), w2s: [w2(15_000, 100)] }), details({ dependents: [child(1, { kind: 'other', birthYear: '1950' })], marriedLivingApart: true }), 'needs a qualifying child'],
+    ['the 2026 earned income credit without a child (Schedule 3-A not final)', input({ year: 2026, eic: eic(0), w2s: [w2(15_000, 100)] }), details(), 'Schedule 3-A'],
+    ['a credit denied before', input({ eic: eic(0), w2s: [w2(15_000, 100)] }), details({ eicDeniedBefore: 'yes' }), 'Form 8862'],
+    ['a child count the details do not support', input({ filingStatus: 'head_of_household', otherDependents: 1, eic: eic(1), w2s: [w2(15_000, 100)] }), details({ dependents: [child(1, { kind: 'other', birthYear: '1990' })] }), 'the details fit 0'],
+    ['no year of birth for Schedule EIC', input({ filingStatus: 'head_of_household', qualifyingChildren: 1, eic: eic(1), w2s: [w2(15_000, 100)] }), details({ dependents: [child(1, { birthYear: '' })] }), 'year of birth'],
+    ['a child of 17 counted as under 17', input({ filingStatus: 'head_of_household', qualifyingChildren: 1, eic: eic(1), w2s: [w2(15_000, 100)] }), details({ dependents: [child(1, { birthYear: '2008' })] }), 'not under 17'],
+    ['someone not resident all year', input({ eic: eic(0, { residentAllYear: 'no' }), w2s: [w2(15_000, 100)] }), details(), '1040-NR'],
+    ['a separate return whose spouse may itemize', input({ filingStatus: 'married_separate', w2s: [w2(60_000, 6_000)] }), details({ confirmations: { onlyW2Income: true, spouseNotItemizing: false } }), 'itemizing'],
     ['head of household with nobody named', input({ filingStatus: 'head_of_household', w2s: [w2(80_000, 6_000)] }), details(), 'qualifying child'],
-    ['the 2026 refundable credit (Schedule 3-A not final)', input({ year: 2026, filingStatus: 'head_of_household', qualifyingChildren: 1, w2s: [w2(20_000, 300)] }), details({ dependents: [child(1)] }), 'Schedule 3-A'],
-    ['three children needing Part II-B', input({ filingStatus: 'head_of_household', qualifyingChildren: 3, w2s: [w2(12_000, 0)] }), details({ dependents: [child(1), child(2), child(3)] }), 'Part II-B'],
+    ['the 2026 refundable credits (Schedule 3-A not final)', input({ year: 2026, filingStatus: 'head_of_household', qualifyingChildren: 1, eic: eic(1), w2s: [w2(20_000, 300)] }), details({ dependents: [child(1)] }), 'Schedule 3-A'],
+    ['three children on a separate return', input({ filingStatus: 'married_separate', qualifyingChildren: 3, w2s: [w2(12_000, 0)] }), details({ dependents: [child(1), child(2), child(3)] }), 'separate returns'],
     ['a mistyped routing number', ONE, details({ directDeposit: { routing: '021000022', account: '1', type: 'checking' } }), 'routing number'],
     ['letters the form cannot print', ONE, details({ you: { firstName: 'Ɛsi', lastName: 'M', ssn: '123-45-6789', occupation: '' } }), 'cannot print'],
     ['the 2026 work question unanswered', input({ year: 2026, w2s: [w2(60_000, 6_000)] }), details({ workAuthorised: { you: '', spouse: '' } }), 'work authorization'],

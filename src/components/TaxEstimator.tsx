@@ -10,6 +10,8 @@ import { parseMoney } from '@/lib/money'
 import type { W2Read } from '@/lib/tax/w2Parse'
 import { useAuth } from '@/hooks/useAuth'
 import Form1040Panel from '@/components/Form1040Panel'
+import EarnedIncomeQuestions from '@/components/EarnedIncomeQuestions'
+import { emptyEicAnswers } from '@/lib/tax/earnedIncomeCredit'
 import { deleteSavedW2, listSavedW2s, needsTwoFactor, saveW2, type SavedW2, type SavedW2Values } from '@/lib/taxDocuments'
 
 /** What was read from a PDF into one W-2 card, until the user confirms it. */
@@ -65,6 +67,7 @@ const TaxEstimator: React.FC = () => {
   const [children, setChildren] = useState('0')
   const [others, setOthers] = useState('0')
   const [dependent, setDependent] = useState(false)
+  const [eic, setEic] = useState(emptyEicAnswers)
   const [drafts, setDrafts] = useState<W2Draft[]>([emptyW2(1)])
   const [nextId, setNextId] = useState(2)
   const [pdfFills, setPdfFills] = useState<Record<number, PdfFill>>({})
@@ -135,8 +138,9 @@ const TaxEstimator: React.FC = () => {
       otherDependents: Number.parseInt(others, 10) || 0,
       canBeClaimedAsDependent: dependent,
       w2s,
+      eic,
     }
-  }, [drafts, joint, year, status, you, spouse, children, others, dependent])
+  }, [eic, drafts, joint, year, status, you, spouse, children, others, dependent])
 
   const estimate = useMemo(() => estimateFederalTax(input), [input])
 
@@ -483,6 +487,17 @@ const TaxEstimator: React.FC = () => {
           <Button type="button" variant="outline" onClick={() => { setDrafts(list => [...list, emptyW2(nextId)]); setNextId(id => id + 1) }}>
             <Plus className="h-4 w-4 mr-2" /> Add another W-2
           </Button>
+
+          {estimate.ok && estimate.detail.mayQualifyForEic && status !== 'married_separate' && (
+            <EarnedIncomeQuestions
+              year={year}
+              status={status}
+              dependents={input.qualifyingChildren + input.otherDependents}
+              answers={eic}
+              onChange={setEic}
+              amount={estimate.detail.eic}
+            />
+          )}
         </div>
 
         <div className="space-y-4 lg:sticky lg:top-24 lg:self-start">

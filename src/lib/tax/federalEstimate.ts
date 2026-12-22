@@ -22,6 +22,7 @@ import {
   MEDICARE_RATE, RATES, SOCIAL_SECURITY_RATE, TAX_TABLE_LIMIT,
   type Brackets, type FederalYear, type FilingStatus,
 } from './federalTables';
+import { decideEic, eicAmount, type EicAnswers, type EicDecision } from './earnedIncomeCredit';
 
 export interface W2 {
   /** Whose W-2: only joint returns have a spouse's. */
@@ -53,6 +54,8 @@ export interface TaxInput {
   /** Someone else can claim the taxpayer (or spouse) as a dependent. */
   canBeClaimedAsDependent: boolean;
   w2s: W2[];
+  /** Answers for the earned income credit; left out until they settle it. */
+  eic?: EicAnswers;
   /**
    * Round each line to whole dollars as it is worked out, the way a filed
    * Form 1040 is. The download uses this; the on-screen estimate keeps cents.
@@ -77,10 +80,12 @@ export interface EstimateDetail {
   childCreditAfterPhaseOut: number;
   nonrefundable: number;
   refundable: number;
+  /** The most of the child credit that can be refunded ($1,700 a child). */
+  childRefundCap: number;
   /** 15% of wages above $2,500 (Schedule 8812 line 20). */
   earnedPart: number;
-  /** Three or more children, and Schedule 8812 Part II-B would have to be worked. */
-  needsPartIIB: boolean;
+  /** Schedule 8812 Part II-B, when it has to be worked: lines 21, 24, 25 and 26. */
+  partIIB: { payroll: number; against: number; net: number; larger: number } | null;
   medicareWages: number;
   medicareWithheld: number;
   regularMedicare: number;
@@ -92,6 +97,12 @@ export interface EstimateDetail {
   totalTax: number;
   totalPayments: number;
   mayQualifyForEic: boolean;
+  eic: number;
+  eicChildren: number;
+  /** What was decided about the earned income credit. */
+  eicStatus: EicDecision['status'];
+  /** The instructions say to tick line 27c, "do not want to claim the EIC". */
+  eicTick27c: boolean;
 }
 
 export interface EstimateLine {
@@ -183,8 +194,7 @@ const NOT_INCLUDED = [
   'Income other than W-2 wages: interest, dividends, capital gains, self-employment or 1099 income, unemployment, retirement distributions, Social Security benefits',
   'Adjustments and itemized deductions: IRA, HSA, student loan interest; mortgage interest, state and local taxes, charity',
   'The 2025-2028 deductions for tips, overtime and car loan interest',
-  'Earned income credit, education credits, child and dependent care credit, saver\'s credit',
-  'The additional child tax credit method for three or more children (it can only raise the refund)',
+  'Education credits, child and dependent care credit, saver\'s credit',
   'State and local income tax',
 ];
 
@@ -276,6 +286,47 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   const taxCents = round(exactTaxCents);
   lines.push({ form: '1040 line 16', label: 'Income tax', amount: dollars(taxCents), kind: 'tax', how: taxHow });
 
+  // --- Excess Social Security (used by Part II-B below) --------------------
+  // Excess Social Security: only across two or more employers, per person.
+  const ssMaxCents = Math.round(cents(table.socialSecurityWageBase) * SOCIAL_SECURITY_RATE);
+  let excessSsCents = 0;
+  for (const owner of ['taxpayer', 'spouse'] as const) {
+    const theirs = input.w2s.filter(w => w.owner === owner);
+    for (const w of theirs) {
+      if (cents(w.socialSecurityWithheld) > ssMaxCents) {
+        notes.push(`${w.employer || 'One employer'} withheld more Social Security tax than the yearly maximum ($${dollars(ssMaxCents).toLocaleString()}). That excess is not a credit on your return; the employer should refund it.`);
+      }
+    }
+    if (theirs.length >= 2) {
+      const creditable = theirs.reduce((total, w) => total + Math.min(cents(w.socialSecurityWithheld), ssMaxCents), 0);
+      excessSsCents += Math.max(0, creditable - ssMaxCents);
+    }
+  }
+  excessSsCents = round(excessSsCents);
+
+  // --- Earned income credit (needed before the child credit's Part II-B) ----
+  const dependents = input.qualifyingChildren + input.otherDependents;
+  const eicTable = table.earnedIncomeCredit;
+  // Any dependent may turn out to be a qualifying child for this credit.
+  const mayQualifyForEic = agiCents > 0 && dollars(agiCents) < eicTable.incomeLimit[joint ? 'joint' : 'other'][Math.min(3, dependents)];
+  const eicDecision: EicDecision = decideEic(input.filingStatus, dependents, input.eic);
+  let eicCents = 0;
+  let eicChildren = 0;
+  if (mayQualifyForEic) {
+    if (input.filingStatus === 'married_separate') {
+      notes.push('On a separate return the earned income credit is only for some parents who lived apart from their spouse. It is not worked out here; see irs.gov/eitc.');
+    } else if (eicDecision.status === 'unanswered') {
+      notes.push('At this income you may qualify for the earned income credit. Answer the questions about it to include it; until then it is left out.');
+    } else if (eicDecision.status === 'ineligible') {
+      notes.push(`Earned income credit: not included. ${eicDecision.reason}`);
+    } else {
+      eicChildren = eicDecision.children;
+      eicCents = cents(eicAmount(dollars(wagesCents), eicChildren, joint, eicTable));
+      if (eicCents === 0) notes.push('Earned income credit: your income is above the limit for the number of qualifying children.');
+    }
+  }
+  const eicSettled = !mayQualifyForEic || (input.filingStatus !== 'married_separate' && eicDecision.status !== 'unanswered');
+
   // --- Child tax credit and credit for other dependents (Schedule 8812) ----
   const ctc = table.childTaxCredit;
   const tentativeCents = cents(input.qualifyingChildren * ctc.perChild + input.otherDependents * ctc.otherDependent);
@@ -285,7 +336,7 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   let creditCents = 0;
   let childExcessCents = 0;
   let childReductionCents = 0;
-  let needsPartIIB = false;
+  let partIIB: EstimateDetail['partIIB'] = null;
   const childThreshold = joint ? ctc.phaseOutStart.joint : ctc.phaseOutStart.other;
   if (tentativeCents > 0) {
     const threshold = cents(childThreshold);
@@ -309,6 +360,19 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       const cap = cents(input.qualifyingChildren * ctc.refundablePerChild);
       earnedPart = round(Math.round(Math.max(0, wagesCents - cents(ACTC_EARNED_INCOME_FLOOR)) * ACTC_RATE));
       refundableCents = Math.min(unused, cap, earnedPart);
+      // Part II-B: with three or more children, Social Security and Medicare
+      // tax above the earned income credit can stand in for the 15%.
+      if (input.qualifyingChildren >= 3 && earnedPart < Math.min(unused, cap)) {
+        if (eicSettled) {
+          const payroll = round(input.w2s.reduce((total, w) => total + cents(w.socialSecurityWithheld) + cents(w.medicareWithheld), 0));
+          const against = eicCents + excessSsCents;
+          const net = Math.max(0, payroll - against);
+          partIIB = { payroll: dollars(payroll), against: dollars(against), net: dollars(net), larger: dollars(Math.max(earnedPart, net)) };
+          refundableCents = Math.min(unused, cap, Math.max(earnedPart, net));
+        } else {
+          notes.push('With three or more children the refundable child credit can be larger. That depends on the earned income credit, so answer its questions first.');
+        }
+      }
       if (refundableCents > 0) {
         lines.push({
           form: '1040 line 28',
@@ -317,13 +381,6 @@ export function estimateFederalTax(input: TaxInput): Estimate {
           kind: 'payment',
           how: `The unused credit, up to $${ctc.refundablePerChild.toLocaleString()} per child and 15% of wages above $2,500.`,
         });
-      }
-      if (refundableCents > 0 && input.year >= 2026) {
-        notes.push('For 2026 the IRS is adding Schedule 3-A, which can reduce the refunded part of this credit depending on citizenship or immigration status. It is still a draft and is not applied here.');
-      }
-      if (input.qualifyingChildren >= 3 && earnedPart < Math.min(unused, cap)) {
-        needsPartIIB = true;
-        notes.push('With three or more children, Schedule 8812 has a second method that can give a larger refundable credit. It is not applied here, so the refund may be higher.');
       }
     }
   }
@@ -356,27 +413,17 @@ export function estimateFederalTax(input: TaxInput): Estimate {
     lines.push({ form: '1040 line 25c', label: 'Additional Medicare Tax withheld', amount: dollars(additionalMedicareWithheldCents), kind: 'payment', how: 'Medicare tax withheld above 1.45% of Medicare wages (Form 8959).' });
   }
 
-  // Excess Social Security: only across two or more employers, per person.
-  const ssMaxCents = Math.round(cents(table.socialSecurityWageBase) * SOCIAL_SECURITY_RATE);
-  let excessSsCents = 0;
-  for (const owner of ['taxpayer', 'spouse'] as const) {
-    const theirs = input.w2s.filter(w => w.owner === owner);
-    for (const w of theirs) {
-      if (cents(w.socialSecurityWithheld) > ssMaxCents) {
-        notes.push(`${w.employer || 'One employer'} withheld more Social Security tax than the yearly maximum ($${dollars(ssMaxCents).toLocaleString()}). That excess is not a credit on your return; the employer should refund it.`);
-      }
-    }
-    if (theirs.length >= 2) {
-      const creditable = theirs.reduce((total, w) => total + Math.min(cents(w.socialSecurityWithheld), ssMaxCents), 0);
-      excessSsCents += Math.max(0, creditable - ssMaxCents);
-    }
-  }
-  excessSsCents = round(excessSsCents);
   if (excessSsCents > 0) {
     lines.push({ form: 'Schedule 3 line 11', label: 'Excess Social Security tax withheld', amount: dollars(excessSsCents), kind: 'payment', how: `More than one employer withheld; the yearly maximum is $${dollars(ssMaxCents).toLocaleString()} per person.` });
   }
 
-  const totalPaymentsCents = withheldCents + additionalMedicareWithheldCents + excessSsCents + refundableCents;
+  if (eicCents > 0) {
+    lines.push({
+      form: '1040 line 27a', label: 'Earned income credit', amount: dollars(eicCents), kind: 'payment',
+      how: `From the IRS Earned Income Credit Table: ${eicChildren === 0 ? 'no' : eicChildren >= 3 ? '3 or more' : eicChildren} qualifying ${eicChildren === 1 ? 'child' : 'children'}.`,
+    });
+  }
+  const totalPaymentsCents = withheldCents + additionalMedicareWithheldCents + excessSsCents + refundableCents + eicCents;
   lines.push({ form: '1040 line 33', label: 'Total payments', amount: dollars(totalPaymentsCents), kind: 'subtotal' });
   const resultCents = totalPaymentsCents - totalTaxCents;
   lines.push({
@@ -402,12 +449,11 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       notes.push(`${name}: box 6 ($${w.medicareWithheld.toLocaleString()}) is not what 1.45% of box 5 gives ($${dollars(expectedMedicare).toLocaleString()} expected). Check the numbers were copied correctly.`);
     }
   });
-  // Any dependent may count as a qualifying child for this credit (a student
-  // under 24, say), so both kinds are counted: this only asks people to check.
-  const eicChildren = Math.min(3, input.qualifyingChildren + input.otherDependents);
-  const mayQualifyForEic = agiCents > 0 && dollars(agiCents) < table.eicIncomeLimit[joint ? 'joint' : 'other'][eicChildren];
-  if (mayQualifyForEic) {
-    notes.push('At this income you may qualify for the earned income credit, which this estimate does not include. It would increase your refund.');
+  if (eicCents + refundableCents > 0) {
+    if (input.year >= 2026) {
+      notes.push('For 2026 the IRS is adding Schedule 3-A, which can reduce the refunded part of the earned income credit and the additional child tax credit depending on citizenship or immigration status. It is still a draft and is not applied here.');
+    }
+    notes.push('By law the IRS cannot send refunds that include the earned income credit or additional child tax credit before mid-February.');
   }
 
   return {
@@ -432,8 +478,9 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       childCreditAfterPhaseOut: dollars(creditCents),
       nonrefundable: dollars(nonrefundableCents),
       refundable: dollars(refundableCents),
+      childRefundCap: input.qualifyingChildren * ctc.refundablePerChild,
       earnedPart: dollars(earnedPart),
-      needsPartIIB,
+      partIIB,
       medicareWages: dollars(medicareWagesCents),
       medicareWithheld: dollars(medicareWithheldCents),
       regularMedicare: dollars(regularMedicareCents),
@@ -445,6 +492,10 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       totalTax: dollars(totalTaxCents),
       totalPayments: dollars(totalPaymentsCents),
       mayQualifyForEic,
+      eic: dollars(eicCents),
+      eicChildren,
+      eicStatus: eicDecision.status,
+      eicTick27c: mayQualifyForEic && eicDecision.status === 'ineligible' && eicDecision.tick27c,
     },
     notes,
     notIncluded: NOT_INCLUDED,
