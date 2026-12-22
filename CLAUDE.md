@@ -191,10 +191,21 @@ Revenue Procedure figures, sources, and hand-worked cases.
 only on upload, worker from our bundle) reads the PDF's text in the browser; each box's amount
 is the money text nearest its label, below it or on its line, and nearer to it than to any
 other label. Every copy on the page is read and they must agree, or the box is flagged. A box
-not found stays empty; a scan with no text, or a PDF without a W-2 title, is refused. The SSN
+not found stays empty; a PDF without a W-2 title is refused. The SSN
 is never read. Boxes read from a PDF are marked and the estimate is withheld until the user
 ticks that they checked them. `w2Read.test.ts` builds W-2 PDFs with jsPDF and reads them back
 through the real pdf.js extraction.
+
+**W-2 photos and scans** (`lib/tax/w2Image.ts`, `w2Scan.ts`, `w2Ocr.ts`): a picture, or a PDF with no text, goes
+through Tesseract **in the browser**, every part served from this site (the library's default is a public CDN; the
+language file comes from the `ocr-language` plugin in `vite.config.ts`). Plain OCR read $98,906.08 as $8,906.08, so
+no reading is trusted alone: the picture is evened, straightened and its ruled lines erased; the page is read once to
+find boxes; each amount is cut out and read four more times; a box is filled only when **at least three readings agree
+and none differs**, else it is empty with a note. An amount counts only **inside its own column under its own label**:
+`parseW2`'s nearest-label rule credited box 6's amount to box 5 when label 6 was unread, and all readings agreed.
+Boxes 4 and 6 are checked against 6.2% and 1.45%. A box that could not be read must be typed before the user can
+confirm (an empty box counts as $0). Changing any of this: re-measure on pictures with known amounts, and any wrong
+value is a failure; blanks are fine.
 
 **Saved W-2s** (`backend/modules/tax`, `/api/v1/tax/w2s`, `lib/taxDocuments.ts`): optional "Save
 to my account". The whole W-2 is one fieldCrypto value in `tax_documents.payload` (a CHECK
