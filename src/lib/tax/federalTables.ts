@@ -36,6 +36,17 @@ export interface FederalYear {
     phaseOutStart: { joint: ByChildren; other: ByChildren };
     /** Income at which nothing is left. */
     incomeLimit: { joint: ByChildren; other: ByChildren };
+    /** The most investment income someone can have and still claim it. */
+    investmentIncomeLimit: number;
+  };
+  /** Taxable income up to which qualified dividends and capital gain are taxed at 0%, then 15%. */
+  capitalGains: Record<'zeroUpTo' | 'fifteenUpTo', Record<Exclude<FilingStatus, 'surviving_spouse'>, number>>;
+  /** Form 6251. `higherRateAbove` is halved on a separate return. */
+  minimumTax: {
+    exemption: Record<Exclude<FilingStatus, 'surviving_spouse'>, number>;
+    phaseOutStart: Record<Exclude<FilingStatus, 'surviving_spouse'>, number>;
+    phaseOutRate: number;
+    higherRateAbove: number;
   };
   sources: string[];
 }
@@ -62,6 +73,17 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
       earnedAmount: [8_490, 12_730, 17_880, 17_880],
       phaseOutStart: { joint: [17_730, 30_470, 30_470, 30_470], other: [10_620, 23_350, 23_350, 23_350] },
       incomeLimit: { joint: [26_214, 57_554, 64_430, 68_675], other: [19_104, 50_434, 57_310, 61_555] },
+      investmentIncomeLimit: 11_950,
+    },
+    capitalGains: {
+      zeroUpTo: { single: 48_350, married_joint: 96_700, married_separate: 48_350, head_of_household: 64_750 },
+      fifteenUpTo: { single: 533_400, married_joint: 600_050, married_separate: 300_000, head_of_household: 566_700 },
+    },
+    minimumTax: {
+      exemption: { single: 88_100, married_joint: 137_000, married_separate: 68_500, head_of_household: 88_100 },
+      phaseOutStart: { single: 626_350, married_joint: 1_252_700, married_separate: 626_350, head_of_household: 626_350 },
+      phaseOutRate: 0.25,
+      higherRateAbove: 239_100,
     },
     sources: [
       'Brackets: Rev. Proc. 2024-40; IRS "Federal income tax rates and brackets"',
@@ -71,6 +93,7 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
       'Child tax credit: IRS "Tax credits for individuals" (2025: $2,200, up to $1,700 refundable)',
       'Social Security wage base: SSA Contribution and Benefit Base ($176,100)',
       'Tax Table and Earned Income Credit Table: Publication 1040 (2025); who may claim: Form 1040 instructions (2025), line 27a',
+      'Interest and dividends: Form 1040 instructions (2025), lines 2a to 7b and the Qualified Dividends and Capital Gain Tax Worksheet; Form 8960 and Form 6251 (2025) with their instructions',
     ],
   },
   2026: {
@@ -91,12 +114,24 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
       earnedAmount: [8_680, 13_020, 18_290, 18_290],
       phaseOutStart: { joint: [18_140, 31_160, 31_160, 31_160], other: [10_860, 23_890, 23_890, 23_890] },
       incomeLimit: { joint: [26_820, 58_863, 65_899, 70_244], other: [19_540, 51_593, 58_629, 62_974] },
+      investmentIncomeLimit: 12_200,
+    },
+    capitalGains: {
+      zeroUpTo: { single: 49_450, married_joint: 98_900, married_separate: 49_450, head_of_household: 66_200 },
+      fifteenUpTo: { single: 545_500, married_joint: 613_700, married_separate: 306_850, head_of_household: 579_600 },
+    },
+    minimumTax: {
+      exemption: { single: 90_100, married_joint: 140_200, married_separate: 70_100, head_of_household: 90_100 },
+      phaseOutStart: { single: 500_000, married_joint: 1_000_000, married_separate: 500_000, head_of_household: 500_000 },
+      phaseOutRate: 0.5,
+      higherRateAbove: 244_500,
     },
     sources: [
       'Brackets, standard deduction, additional standard deduction, child tax credit: Rev. Proc. 2025-32; Pub. 505 (2026) Schedules X-Z',
       'Senior deduction (2025-2028): IRS newsroom; Schedule 1-A',
       'Social Security wage base: SSA Contribution and Benefit Base ($184,500)',
       'Tax Table and Earned Income Credit Table: Publication 1040 (2026); who may claim: Publication 596 (2026)',
+      'Interest and dividends: Pub. 505 (2026) Worksheet 2-7; Form 8960 and Form 6251 (2026); investment income limit: Publication 596 (2026)',
     ],
   },
 };

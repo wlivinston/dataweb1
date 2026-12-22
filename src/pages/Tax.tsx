@@ -9,7 +9,7 @@ const TaxPage = () => (
   <div className="min-h-screen bg-white">
     <SeoMeta
       title="Federal Tax Estimate | DataAfrik"
-      description="Estimate your federal income tax refund or balance due from your W-2s."
+      description="Estimate your federal income tax refund or balance due from your W-2s, interest and dividends."
       path="/tax"
     />
     <Navbar />

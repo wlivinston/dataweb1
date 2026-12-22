@@ -6,6 +6,7 @@ import { incomeTaxCents, type TaxInput, type W2 } from '../tax/federalEstimate'
 import { FEDERAL_YEARS } from '../tax/federalTables'
 import { type EicAnswers } from '../tax/earnedIncomeCredit'
 import { buildReturn, emptyFilingDetails, routingValid, ssnProblem, type DependentDetails, type FilingDetails, type FormId } from '../tax/form1040'
+import { type DividendStatement, type InterestStatement } from '../tax/investmentIncome'
 import { fillReturn } from '../tax/formPdf'
 import formFields from '../tax/formFields.json'
 import irsTable from './fixtures/irsTaxTable.json'
@@ -52,6 +53,12 @@ describe('the field map matches the official forms', () => {
       for (const a of await (await doc.getPage(page)).getAnnotations()) if (a.fieldName) boxes.set(a.fieldName, { rect: a.rect, page })
     }
     for (const name of [...Object.values(map.text), ...Object.values(map.checks)] as string[]) expect(boxes.has(name) ? 'found' : name).toBe('found')
+    // Schedule B: each payer's amount is on the payer's own row.
+    const text = map.text as Record<string, string>
+    for (const key of Object.keys(text).filter(k => /^(int|div)\d+$/.test(k))) {
+      const amount = boxes.get(text[key.replace(/(\d+)$/, 'Amount$1')])!
+      expect([key, amount.rect[1]]).toEqual([key, boxes.get(text[key])!.rect[1]])
+    }
     for (const [line, name] of Object.entries(map.lines as Record<string, string>)) {
       const box = boxes.get(name)!
       const beside = words
@@ -82,7 +89,8 @@ const details = (over: Partial<FilingDetails> = {}): FilingDetails => ({
   street: '12 Main St', city: 'Bowie', state: 'md', zip: '20715', digitalAssets: 'no', mainHomeInUs: true,
   workAuthorised: { you: 'yes', spouse: 'yes' },
   eicDeniedBefore: 'no',
-  confirmations: { onlyW2Income: true, spouseNotItemizing: true },
+  foreignAccount: 'no', foreignTrust: 'no', otherBoxes: 'no', underParentsRate: 'no',
+  confirmations: { onlyW2Income: true, spouseNotItemizing: true, heldShares: true },
   ...over,
 })
 /** Every EIC question answered so that it can be claimed. */
@@ -100,6 +108,9 @@ const problems = (i: TaxInput, d: FilingDetails) => {
 }
 const formOf = (r: ReturnType<typeof built>, id: FormId) => r.forms.find(f => f.id === id)
 
+
+const int = (payer: string, interest: number, over: Partial<InterestStatement> = {}): InterestStatement => ({ payer, interest, treasury: 0, federalWithheld: 0, taxExempt: 0, ...over })
+const div = (payer: string, ordinary: number, qualified: number, over: Partial<DividendStatement> = {}): DividendStatement => ({ payer, ordinary, qualified, capitalGain: 0, federalWithheld: 0, exemptInterest: 0, ...over })
 
 const JOINT = input({ filingStatus: 'married_joint', spouse: { age65OrOlder: false, blind: false }, qualifyingChildren: 2, w2s: [w2(70_000.4, 4_000.5), w2(30_000.3, 1_500.2, 'spouse')] })
 const JOINT_DETAILS = details({ dependents: [child(1), child(2, { relationship: 'Daughter' })], directDeposit: { routing: '021000021', account: '12345678', type: 'checking' } })
@@ -197,12 +208,77 @@ describe('whole returns, worked by hand', () => {
     expect(formOf(r, 'f1040s2')!.lines).toEqual({ '11': 180, '21': 180 })
   })
 
+  // 2025 single, wages 60,000, withheld 6,000. Interest 1,200.50 and 700.50:
+  //   Schedule B lists 1,201 and 701, so line 2 is 1,902 (the cents add to 1,901).
+  //   Dividends 2,000, 1,500 qualified; capital gain 300; tax-exempt 40; withheld 50.
+  //   AGI 64,202; taxable 48,452. Of the 1,800 taxed separately, 48,350 - 46,652 = 1,698
+  //   is at 0% and 102 at 15% = 15.30 -> 15. Ordinary 46,652: row midpoint 46,675 ->
+  //   1,192.50 + 12% x 34,750 = 5,362.50 -> 5,363. Tax 5,378; refund 6,050 - 5,378 = 672
+  it('2025 interest and dividends: Schedule B and the lines of Form 1040', () => {
+    const r = built(input({ w2s: [w2(60_000, 6_000)], interest: [int('Bank A', 1_200.5), int('Bank B', 600.5, { treasury: 100, taxExempt: 40 })], dividends: [div('Fund', 2_000, 1_500, { capitalGain: 300, federalWithheld: 50 })] }), details())
+    expect(r.forms.map(f => f.id)).toEqual(['f1040', 'f1040sb'])
+    expect(formOf(r, 'f1040')!.lines).toEqual({
+      '1a': 60_000, '1z': 60_000, '2a': 40, '2b': 1_902, '3a': 1_500, '3b': 2_000, '7a': 300, '9': 64_202, '11a': 64_202, '11b': 64_202, '12e': 15_750, '14': 15_750, '15': 48_452,
+      '16': 5_378, '18': 5_378, '22': 5_378, '24': 5_378, '25a': 6_000, '25b': 50, '25d': 6_050, '33': 6_050, '34': 672, '35a': 672,
+    })
+    expect(formOf(r, 'f1040')!.checks).toContain('noScheduleD')
+    expect(formOf(r, 'f1040sb')).toMatchObject({ lines: { '2': 1_902, '4': 1_902, '6': 2_000 }, checks: ['foreignNo', 'trustNo'] })
+    expect(formOf(r, 'f1040sb')!.text).toMatchObject({ int1: 'Bank A', intAmount1: '1,201', int2: 'Bank B', intAmount2: '701', div1: 'Fund', divAmount1: '2,000' })
+  })
+
+  it('leaves Schedule B out up to $1,500, and adds it for a foreign account alone', () => {
+    const at = (interest: number) => built(input({ w2s: [w2(60_000, 6_000)], interest: [int('Bank', interest)] }), details()).forms.map(f => f.id)
+    expect(at(1_500)).toEqual(['f1040'])
+    expect(at(1_500.01)).toEqual(['f1040', 'f1040sb'])
+    // Without Schedule B the cents are added first: 0.40 + 0.40 = 0.80 -> 1.
+    expect(formOf(built(input({ w2s: [w2(60_000, 6_000)], interest: [int('A', 0.4), int('B', 0.4)] }), details()), 'f1040')!.lines['2b']).toBe(1)
+    const abroad = built(input({ w2s: [w2(60_000, 6_000)] }), details({ foreignAccount: 'yes', fbarRequired: 'yes', foreignCountries: 'Ghana' }))
+    expect(formOf(abroad, 'f1040sb')).toMatchObject({ lines: {}, checks: ['foreignYes', 'trustNo', 'fbarYes'], text: { country: 'Ghana' } })
+    expect(formOf(built(input({ w2s: [w2(60_000, 6_000)] }), details({ foreignAccount: 'yes', fbarRequired: 'no' })), 'f1040sb')!.checks).toContain('fbarNo')
+  })
+
+  // 2025 joint, wages 270,000 (Additional Medicare 180), qualified dividends 10,000:
+  //   30,000 over 250,000, dividends less, 3.8% x 10,000 = 380. Schedule 2: 180 + 380 = 560.
+  //   Taxable 248,500; ordinary 238,500 -> 2,385 + 8,772 + 24,145 + 7,632 = 42,934; + 1,500 = 44,434.
+  // 2026 single, wages 190,000, interest 30,000: 3.8% x 20,000 = 760.
+  //   Taxable 203,900 -> 1,240 + 4,560 + 12,166 + 23,058 + 680 = 41,704; owed 42,464 - 40,000.
+  it('Form 8960 and Schedule 2, on each year\'s line numbers', () => {
+    const y25 = built(input({ filingStatus: 'married_joint', spouse: { age65OrOlder: false, blind: false }, w2s: [w2(150_000, 20_000), w2(120_000, 15_000, 'spouse')], dividends: [div('Fund', 10_000, 10_000)] }), details())
+    expect(y25.forms.map(f => f.id)).toEqual(['f1040', 'f1040s2', 'f1040sb', 'f8959', 'f8960'])
+    expect(formOf(y25, 'f1040s2')!.lines).toEqual({ '11': 180, '12': 380, '21': 560 })
+    expect(formOf(y25, 'f1040')!.lines).toMatchObject({ '16': 44_434, '23': 560, '24': 44_994, '37': 9_994 })
+    expect(formOf(y25, 'f8960')!.lines).toEqual({ '2': 10_000, '8': 10_000, '12': 10_000, '13': 280_000, '14': 250_000, '15': 30_000, '16': 10_000, '17': 380 })
+    const y26 = built(input({ year: 2026, w2s: [w2(190_000, 40_000)], interest: [int('Bank', 30_000)] }), details())
+    expect(formOf(y26, 'f1040s2')!.lines).toEqual({ '6': 760, '15': 760, '21': 760 })
+    expect(formOf(y26, 'f1040')!.lines).toMatchObject({ '16': 41_704, '23': 760, '24a': 42_464, '37': 2_464 })
+    expect(formOf(y26, 'f8960')!.lines).toMatchObject({ '1': 30_000, '15': 20_000, '16': 20_000, '17': 760 })
+  })
+
+  // 2025 head of household, one child, wages 20,000, interest 5,000, withheld 300:
+  //   taxable 1,375 -> row midpoint 1,387.50 -> 139, covered by the child credit;
+  //   refundable min(2,061, 1,700, 15% x 17,500); credit 4,060 (AGI 25,000); payments 6,060
+  it('Schedule 8812 has all income on line 1 but only wages as earned income', () => {
+    const r = built(input({ filingStatus: 'head_of_household', qualifyingChildren: 1, eic: eic(1), w2s: [w2(20_000, 300)], interest: [int('Bank', 5_000)] }), details({ dependents: [child(1)] }))
+    expect(formOf(r, 'f1040s8')!.lines).toMatchObject({ '1': 25_000, '3': 25_000, '13': 139, '14': 139, '16a': 2_061, '18a': 20_000, '19': 17_500, '27': 1_700 })
+    expect(formOf(r, 'f1040')!.lines).toMatchObject({ '16': 139, '24': 0, '27a': 4_060, '28': 1_700, '33': 6_060, '34': 6_060 })
+  })
+
+  // Schedule 1-A, 2025, age 65, wages 70,000 + interest 10,000: 6% x 5,000 = 300.
+  it('Schedule 1-A starts from all income', () => {
+    const r = built(input({ taxpayer: { age65OrOlder: true, blind: false }, w2s: [w2(70_000, 9_000)], interest: [int('Bank', 10_000)] }), details())
+    expect(formOf(r, 'f1040s1a')!.lines).toMatchObject({ '1': 80_000, '3': 80_000, '31': 80_000, '33': 5_000, '34': 300, '38': 5_700 })
+  })
+
   // The amount carried to another form, read from the forms' own words.
   it.each([
     [2025, 'f8959', 'Schedule 2 (Form 1040), line 11', '18'],
     [2026, 'f8959', 'Schedule 2 (Form 1040), line 17b', '12'],
     [2025, 'f1040s1a', 'Form 1040 or 1040-SR, line 13b', '38'],
     [2026, 'f1040s1a', '1040-NR, line 13a', '44'],
+    [2025, 'f1040sb', 'Form 1040 or 1040-SR, line 2b', '4'],
+    [2026, 'f1040sb', 'Form 1040 or 1040-SR, line 2b', '4'],
+    [2025, 'f1040sb', 'Form 1040 or 1040-SR, line 3b', '6'],
+    [2026, 'f1040sb', 'Form 1040 or 1040-SR, line 3b', '6'],
     [2025, 'f1040s3', '1040-NR, line 31', '15'],
     [2026, 'f1040s3', '1040-NR, line 31', '15'],
   ])('%s %s says to carry "%s" from line %s, and that line is mapped', async (year, id, phrase, line) => {
@@ -219,11 +295,16 @@ describe('whole returns, worked by hand', () => {
   it('the arithmetic printed on the 1040 always adds up', () => {
     for (let wages = 1_000.37; wages < 420_000; wages += 7_313.41) {
       for (const year of [2025, 2026]) {
-        const r = built(input({ year, eic: eic(0, { age25to64: year === 2025 ? 'yes' : 'no' }), w2s: [w2(wages, wages * 0.11), w2(wages / 3, 500.55)] }), details())
+        const r = built(input({ year, eic: eic(0, { age25to64: year === 2025 ? 'yes' : 'no' }), w2s: [w2(wages, wages * 0.11), w2(wages / 3, 500.55)], interest: [int('A', wages / 97), int('B', wages / 71)], dividends: [div('C', wages / 50, wages / 90, { capitalGain: wages / 83, federalWithheld: 7.77 })] }), details())
         const l = formOf(r, 'f1040')!.lines
+        expect(l['9']).toBe(l['1z'] + l['2b'] + l['3b'] + l['7a'])
+        const sb = formOf(r, 'f1040sb')
+        if (sb) expect(Number(sb.text.intAmount1.replace(/,/g, '')) + Number(sb.text.intAmount2.replace(/,/g, ''))).toBe(l['2b'])
+        const s2 = formOf(r, 'f1040s2')
+        expect(s2?.lines['21'] ?? 0).toBe((formOf(r, 'f8959')?.lines['7'] ?? 0) + (formOf(r, 'f8960')?.lines['17'] ?? 0))
         expect(l['15']).toBe(Math.max(0, l['11b'] - l['14']))
         expect(l[year === 2025 ? '24' : '24a']).toBe(l['22'] + (l['23'] ?? 0))
-        expect(l['33']).toBe(l['25a'] + (l['25c'] ?? 0) + (l['27a'] ?? 0) + (l['31'] ?? 0))
+        expect(l['33']).toBe(l['25a'] + l['25b'] + (l['25c'] ?? 0) + (l['27a'] ?? 0) + (l['31'] ?? 0))
         expect((l['34'] ?? 0) - (l['37'] ?? 0)).toBe(l['33'] - l[year === 2025 ? '24' : '24a'])
       }
     }
@@ -246,6 +327,11 @@ describe('the filled PDF', () => {
     return inside
   }
 
+  const FULL = (year: number) => input({
+    year, w2s: [w2(210_000, 40_000)],
+    interest: Array.from({ length: 14 }, (_, i) => int(`Interest Bank ${i + 1}`, 111 * (i + 1), { taxExempt: 5, federalWithheld: 2 })),
+    dividends: Array.from({ length: 15 }, (_, i) => div(`Dividend Fund ${i + 1}`, 97 * (i + 1), 50, { capitalGain: 12 })),
+  })
   const SENIOR = input({ filingStatus: 'married_joint', taxpayer: { age65OrOlder: true, blind: false }, spouse: { age65OrOlder: true, blind: true }, otherDependents: 1, w2s: [w2(150_000, 20_000), w2(120_000, 15_000, 'spouse')] })
   it.each<[string, TaxInput, FilingDetails, FormId[]]>([
     ['2025 joint', JOINT, JOINT_DETAILS, ['f1040', 'f1040s8']],
@@ -254,6 +340,9 @@ describe('the filled PDF', () => {
       details({ dependents: [child(1, { disabled: true }), child(2), child(3), child(4, { kind: 'other', birthYear: '1990', disabled: true })], marriedLivingApart: true }), ['f1040', 'f1040sei', 'f1040s8']],
     ['2026 single, two employers', input({ year: 2026, w2s: [w2(150_000, 30_000), w2(100_000, 20_000)] }), details(), ['f1040', 'f1040s2', 'f1040s3', 'f8959']],
     ['2026 not claiming the credit', input({ year: 2026, eic: eic(0, { mainHomeInUs: 'no' }), w2s: [w2(15_000, 100)] }), details(), ['f1040']],
+    ['2025 investment income, every row of Schedule B', FULL(2025), details({ foreignAccount: 'yes', fbarRequired: 'yes', foreignCountries: 'Ghana, Nigeria' }), ['f1040', 'f1040s2', 'f1040sb', 'f8959', 'f8960']],
+    ['2026 investment income, every row of Schedule B', FULL(2026), details({ foreignAccount: 'yes', fbarRequired: 'no' }), ['f1040', 'f1040s2', 'f1040sb', 'f8959', 'f8960']],
+    ['2025 no foreign account', input({ w2s: [w2(60_000, 6_000)], interest: [int('Bank', 2_000)] }), details(), ['f1040', 'f1040sb']],
   ])('%s: on every form, each value is inside its own box and unused boxes are empty', async (_, i, d, ids) => {
     const r = built(i, d)
     expect(r.forms.map(f => f.id)).toEqual(ids)
@@ -278,6 +367,7 @@ describe('the filled PDF', () => {
 
 describe('what it refuses, with the reason', () => {
   const ONE = input({ w2s: [w2(60_000, 6_000)] })
+  const EARNER = input({ w2s: [w2(60_000, 6_000)], interest: [int('Bank', 2_701)] })
   it.each<[string, TaxInput, FilingDetails, string]>([
     ['a missing name', ONE, details({ you: { firstName: '', lastName: 'M', ssn: '123-45-6789', occupation: '' } }), 'first and last name'],
     ['a short SSN', ONE, details({ you: { firstName: 'A', lastName: 'M', ssn: '123-45-678', occupation: '' } }), '9 digits'],
@@ -287,7 +377,7 @@ describe('what it refuses, with the reason', () => {
     ['a child living elsewhere', JOINT, details({ dependents: [child(1), child(2, { livedWithYou: false })] }), 'Form 8332'],
     ['digital assets', ONE, details({ digitalAssets: 'yes' }), 'digital asset'],
     ['the digital question unanswered', ONE, details({ digitalAssets: '' }), 'Answer the digital assets'],
-    ['other income not ruled out', ONE, details({ confirmations: { onlyW2Income: false, spouseNotItemizing: true } }), 'all your income'],
+    ['other income not ruled out', ONE, details({ confirmations: { onlyW2Income: false, spouseNotItemizing: true, heldShares: true } }), 'all your income'],
     ['the earned income credit questions unanswered', input({ w2s: [w2(15_000, 100)] }), details(), 'Answer its questions'],
     ['a married head of household with no qualifying child', input({ filingStatus: 'head_of_household', otherDependents: 1, eic: eic(0), w2s: [w2(15_000, 100)] }), details({ dependents: [child(1, { kind: 'other', birthYear: '1950' })], marriedLivingApart: true }), 'needs a qualifying child'],
     ['the 2026 earned income credit without a child (Schedule 3-A not final)', input({ year: 2026, eic: eic(0), w2s: [w2(15_000, 100)] }), details(), 'Schedule 3-A'],
@@ -296,7 +386,19 @@ describe('what it refuses, with the reason', () => {
     ['no year of birth for Schedule EIC', input({ filingStatus: 'head_of_household', qualifyingChildren: 1, eic: eic(1), w2s: [w2(15_000, 100)] }), details({ dependents: [child(1, { birthYear: '' })] }), 'year of birth'],
     ['a child of 17 counted as under 17', input({ filingStatus: 'head_of_household', qualifyingChildren: 1, eic: eic(1), w2s: [w2(15_000, 100)] }), details({ dependents: [child(1, { birthYear: '2008' })] }), 'not under 17'],
     ['someone not resident all year', input({ eic: eic(0, { residentAllYear: 'no' }), w2s: [w2(15_000, 100)] }), details(), '1040-NR'],
-    ['a separate return whose spouse may itemize', input({ filingStatus: 'married_separate', w2s: [w2(60_000, 6_000)] }), details({ confirmations: { onlyW2Income: true, spouseNotItemizing: false } }), 'itemizing'],
+    ['foreign accounts not answered', ONE, details({ foreignAccount: '' }), 'foreign accounts'],
+    ['a foreign trust', ONE, details({ foreignTrust: 'yes' }), 'Form 3520'],
+    ['the FBAR question unanswered', ONE, details({ foreignAccount: 'yes' }), 'FinCEN Form 114'],
+    ['an FBAR with no country', ONE, details({ foreignAccount: 'yes', fbarRequired: 'yes' }), 'country or countries'],
+    ['more countries than fit', ONE, details({ foreignAccount: 'yes', fbarRequired: 'yes', foreignCountries: 'Ghana, Nigeria, Kenya, South Africa, United Kingdom' }), 'too long'],
+    ['other 1099 boxes not answered', EARNER, details({ otherBoxes: '' }), 'does not cover'],
+    ['other 1099 boxes with amounts', EARNER, details({ otherBoxes: 'yes' }), 'Schedule D'],
+    ['a payer with no name on Schedule B', input({ w2s: [w2(60_000, 6_000)], interest: [int(' ', 1_600)] }), details(), 'payer'],
+    ['too many payers', input({ w2s: [w2(60_000, 6_000)], interest: Array.from({ length: 15 }, () => int('Bank', 200)) }), details(), 'has room for 14'],
+    ['shares not held long enough', input({ w2s: [w2(60_000, 6_000)], dividends: [div('Fund', 100, 100)] }), details({ confirmations: { onlyW2Income: true, spouseNotItemizing: true, heldShares: false } }), 'long enough'],
+    ['the parents\' rate not answered', EARNER, details({ underParentsRate: '' }), 'age and support'],
+    ['the parents\' rate applying', EARNER, details({ underParentsRate: 'yes' }), 'Form 8615'],
+    ['a separate return whose spouse may itemize', input({ filingStatus: 'married_separate', w2s: [w2(60_000, 6_000)] }), details({ confirmations: { onlyW2Income: true, spouseNotItemizing: false, heldShares: true } }), 'itemizing'],
     ['head of household with nobody named', input({ filingStatus: 'head_of_household', w2s: [w2(80_000, 6_000)] }), details(), 'qualifying child'],
     ['the 2026 refundable credits (Schedule 3-A not final)', input({ year: 2026, filingStatus: 'head_of_household', qualifyingChildren: 1, eic: eic(1), w2s: [w2(20_000, 300)] }), details({ dependents: [child(1)] }), 'Schedule 3-A'],
     ['three children on a separate return', input({ filingStatus: 'married_separate', qualifyingChildren: 3, w2s: [w2(12_000, 0)] }), details({ dependents: [child(1), child(2), child(3)] }), 'separate returns'],

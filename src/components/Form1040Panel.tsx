@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { estimateFederalTax, type TaxInput } from '@/lib/tax/federalEstimate'
+import { KIDDIE_TAX_LIMIT } from '@/lib/tax/investmentIncome'
 import {
   buildReturn, emptyDependent, emptyFilingDetails, type DependentDetails, type FilingDetails, type PersonDetails,
 } from '@/lib/tax/form1040'
@@ -75,10 +76,16 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
     ]
   }, [entered, input.qualifyingChildren, input.otherDependents])
 
-  const claimsEic = useMemo(() => {
+  const { claimsEic, qualified, investment } = useMemo(() => {
     const estimate = estimateFederalTax({ ...input, wholeDollars: true })
-    return { any: estimate.ok && estimate.detail.eic > 0, withChildren: estimate.ok && estimate.detail.eic > 0 && estimate.detail.eicChildren > 0 }
+    const detail = estimate.ok ? estimate.detail : null
+    return {
+      claimsEic: { any: (detail?.eic ?? 0) > 0, withChildren: (detail?.eic ?? 0) > 0 && (detail?.eicChildren ?? 0) > 0 },
+      qualified: (detail?.qualifiedDividends ?? 0) > 0,
+      investment: detail ? detail.interest + detail.dividends + detail.capitalGains : 0,
+    }
   }, [input])
+  const has1099s = (input.interest?.length ?? 0) + (input.dividends?.length ?? 0) > 0
 
   const result = useMemo(() => buildReturn(input, { ...details, dependents }), [input, details, dependents])
 
@@ -206,6 +213,28 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
               )}
               <YesNo name="digital" value={details.digitalAssets} onChange={v => set('digitalAssets', v)}
                 legend={`At any time during ${input.year}, did you receive, sell, exchange or otherwise dispose of a digital asset (such as cryptocurrency)?`} />
+              <YesNo name="foreign-account" value={details.foreignAccount} onChange={v => set('foreignAccount', v)}
+                legend={`At any time during ${input.year}, did you${joint ? ' or your spouse' : ''} have a financial account in a foreign country, or signature authority over one? (Bank, savings, brokerage and mutual fund accounts count, whatever the balance.)`} />
+              {details.foreignAccount === 'yes' && (
+                <div className="space-y-3 border-l-2 pl-3">
+                  <YesNo name="fbar" value={details.fbarRequired} onChange={v => set('fbarRequired', v)}
+                    legend="Did your foreign accounts together exceed $10,000 at any time in the year, so that you must file FinCEN Form 114 (FBAR)?" />
+                  {details.fbarRequired === 'yes' && <Field id="f-countries" label="Country or countries where the accounts are" placeholder="Ghana" value={details.foreignCountries} onChange={v => set('foreignCountries', v)} />}
+                  <p className="text-xs text-gray-500">
+                    The FBAR is a separate form that you file online at fincen.gov, not with your tax return. Larger foreign assets can also need Form 8938, which is not made here. Interest earned abroad is taxable: add it above.
+                  </p>
+                </div>
+              )}
+              <YesNo name="foreign-trust" value={details.foreignTrust} onChange={v => set('foreignTrust', v)}
+                legend={`During ${input.year}, did you receive a distribution from a foreign trust, or were you the grantor of, or transferor to, one?`} />
+              {has1099s && (
+                <YesNo name="other-boxes" value={details.otherBoxes} onChange={v => set('otherBoxes', v)}
+                  legend="Do any of your 1099s have an amount in 1099-INT box 9 or 10, or 1099-DIV box 2b, 2c, 2d or 13?" />
+              )}
+              {!joint && investment > KIDDIE_TAX_LIMIT && (
+                <YesNo name="under-parents" value={details.underParentsRate} onChange={v => set('underParentsRate', v)}
+                  legend={`At the end of ${input.year}, was a parent of yours alive and were you under 18; or 18, or a full-time student aged 19 to 23, whose pay did not cover more than half of your own support?`} />
+              )}
               {input.year >= 2026 && (
                 <>
                   <YesNo name="work-you" value={details.workAuthorised.you} onChange={v => set('workAuthorised', { ...details.workAuthorised, you: v })}
@@ -232,8 +261,13 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
             <fieldset className="space-y-2">
               <legend className="text-sm font-medium">Please confirm</legend>
               <Tick checked={details.confirmations.onlyW2Income} onChange={v => confirm('onlyW2Income', v)}>
-                These W-2s are all the income I{joint ? ' and my spouse' : ''} had in {input.year}. I had no interest, dividends, self-employment or other income, made no estimated tax payments, and am taking the standard deduction.
+                The W-2s, interest and dividends entered above are all the income I{joint ? ' and my spouse' : ''} had in {input.year}, and all of it was mine{joint ? ' or theirs' : ''}. I sold no stock or property, had no self-employment or other income, made no estimated tax payments, and am taking the standard deduction.
               </Tick>
+              {qualified && (
+                <Tick checked={details.confirmations.heldShares} onChange={v => confirm('heldShares', v)}>
+                  I held the shares that paid the qualified dividends for more than 60 days around each dividend date. (Long-term fund holders usually have; if you bought and sold quickly, check first.)
+                </Tick>
+              )}
               {separate && <Tick checked={details.confirmations.spouseNotItemizing} onChange={v => confirm('spouseNotItemizing', v)}>My spouse is not itemizing deductions on their own return.</Tick>}
             </fieldset>
 
@@ -251,7 +285,7 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
               <div role="status" className="rounded-md border border-green-300 bg-green-50 p-3 text-sm text-green-900 space-y-1" data-testid="form-done">
                 <p className="font-medium">Downloaded: {done}. The file contains your Social Security number, so keep it somewhere safe.</p>
                 <ol className="list-decimal pl-5 space-y-0.5">
-                  <li>Check every line against your W-2s. You are responsible for what you sign.</li>
+                  <li>Check every line against your W-2s{has1099s ? ' and 1099s' : ''}. You are responsible for what you sign.</li>
                   <li>Print it, and sign and date page 2{joint ? ' (both of you)' : ''}. Unsigned returns are sent back.</li>
                   {claimsEic.any && <li>Refunds with the earned income credit are not sent before mid-February.</li>}
                   <li>Attach a copy of each W-2 to the front.</li>
