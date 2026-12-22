@@ -10,6 +10,8 @@ import { parseMoney } from '@/lib/money'
 import { useAuth } from '@/hooks/useAuth'
 import Form1040Panel from '@/components/Form1040Panel'
 import EarnedIncomeQuestions from '@/components/EarnedIncomeQuestions'
+import InvestmentIncome from '@/components/InvestmentIncome'
+import { statementsFrom, unreadable1099Boxes, type Form1099Draft } from '@/lib/tax/investmentDrafts'
 import { emptyEicAnswers } from '@/lib/tax/earnedIncomeCredit'
 import { deleteSavedW2, listSavedW2s, needsTwoFactor, saveW2, type SavedW2, type SavedW2Values } from '@/lib/taxDocuments'
 
@@ -74,6 +76,7 @@ const TaxEstimator: React.FC = () => {
   const [eic, setEic] = useState(emptyEicAnswers)
   const [drafts, setDrafts] = useState<W2Draft[]>([emptyW2(1)])
   const [nextId, setNextId] = useState(2)
+  const [forms1099, setForms1099] = useState<Form1099Draft[]>([])
   const [pdfFills, setPdfFills] = useState<Record<number, PdfFill>>({})
   const [uploadMessage, setUploadMessage] = useState<{ tone: 'error' | 'info'; text: string } | null>(null)
   const [reading, setReading] = useState(false)
@@ -113,8 +116,8 @@ const TaxEstimator: React.FC = () => {
         if (raw.trim() !== '' && parseMoney(raw) === null) bad.push(`W-2 #${index + 1} box ${box}`)
       }
     })
-    return bad
-  }, [drafts])
+    return [...bad, ...unreadable1099Boxes(forms1099)]
+  }, [drafts, forms1099])
 
   const input = useMemo<TaxInput>(() => {
     const w2s: W2[] = drafts
@@ -142,9 +145,10 @@ const TaxEstimator: React.FC = () => {
       otherDependents: Number.parseInt(others, 10) || 0,
       canBeClaimedAsDependent: dependent,
       w2s,
+      ...statementsFrom(forms1099),
       eic,
     }
-  }, [eic, drafts, joint, year, status, you, spouse, children, others, dependent])
+  }, [eic, drafts, forms1099, joint, year, status, you, spouse, children, others, dependent])
 
   const estimate = useMemo(() => estimateFederalTax(input), [input])
 
@@ -288,7 +292,7 @@ const TaxEstimator: React.FC = () => {
       <div>
         <h1 className="text-2xl sm:text-3xl font-bold text-gray-900">Federal tax estimate</h1>
         <p className="mt-1 text-gray-600">
-          Enter the numbers from your W-2s to estimate your federal income tax refund or balance due.
+          Enter the numbers from your W-2s, and any interest and dividends, to estimate your federal income tax refund or balance due.
         </p>
         <p className="mt-2 flex items-center gap-2 text-sm text-gray-500">
           <Lock className="h-4 w-4" aria-hidden="true" />
@@ -508,6 +512,8 @@ const TaxEstimator: React.FC = () => {
           <Button type="button" variant="outline" onClick={() => { setDrafts(list => [...list, emptyW2(nextId)]); setNextId(id => id + 1) }}>
             <Plus className="h-4 w-4 mr-2" /> Add another W-2
           </Button>
+
+          <InvestmentIncome drafts={forms1099} onChange={setForms1099} />
 
           {estimate.ok && estimate.detail.mayQualifyForEic && status !== 'married_separate' && (
             <EarnedIncomeQuestions

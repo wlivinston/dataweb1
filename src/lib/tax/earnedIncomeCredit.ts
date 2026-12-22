@@ -1,5 +1,5 @@
-// The earned income credit (Form 1040 line 27a), for people whose only income
-// is W-2 wages.
+// The earned income credit (Form 1040 line 27a), for people whose earned
+// income is W-2 wages.
 //
 // Two separate questions:
 //  - who may claim it: the steps in the Form 1040 instructions for line 27a
@@ -89,4 +89,15 @@ export function eicAmount(wages: number, children: number, joint: boolean, eic: 
   const amount = middle < peak ? CREDIT_RATE[k] * middle : middle > start ? max - PHASE_OUT_RATE[k] * (middle - start) : max;
   // toFixed absorbs float noise so an exact half rounds up, as printed.
   return Math.max(0, Math.min(max, Math.floor(Number((amount + 0.5).toFixed(6)))));
+}
+
+/**
+ * Worksheet A: the table is looked up for earned income, and again for
+ * adjusted gross income once that reaches the start of the phase-out; the
+ * smaller figure is the credit.
+ */
+export function eicForIncome(wages: number, agi: number, children: number, joint: boolean, eic: FederalYear['earnedIncomeCredit']): number {
+  const onWages = eicAmount(wages, children, joint, eic);
+  if (agi === wages || agi < eic.phaseOutStart[joint ? 'joint' : 'other'][Math.min(3, children)]) return onWages;
+  return Math.min(onWages, eicAmount(agi, children, joint, eic));
 }

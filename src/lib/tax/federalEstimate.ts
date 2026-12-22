@@ -1,6 +1,8 @@
-// A federal income tax estimate from W-2s, laid out the way Form 1040 does it.
+// A federal income tax estimate from W-2s, interest and dividends, laid out
+// the way Form 1040 does it.
 //
-// Scope, deliberately narrow: wages from W-2s, the standard deduction (with
+// Scope, deliberately narrow: wages from W-2s, interest and dividends from
+// 1099-INT and 1099-DIV (investmentIncome.ts), the standard deduction (with
 // the 65+/blind additions and the 2025-2028 senior deduction), the ordinary
 // brackets, the child tax credit and credit for other dependents (Schedule
 // 8812), Additional Medicare Tax (Form 8959) and excess Social Security
@@ -22,7 +24,11 @@ import {
   MEDICARE_RATE, RATES, SOCIAL_SECURITY_RATE, TAX_TABLE_LIMIT,
   type Brackets, type FederalYear, type FilingStatus,
 } from './federalTables';
-import { decideEic, eicAmount, type EicAnswers, type EicDecision } from './earnedIncomeCredit';
+import {
+  minimumTaxCents, preferredTaxCents, KIDDIE_TAX_LIMIT, NET_INVESTMENT_RATE, NET_INVESTMENT_THRESHOLD,
+  type DividendStatement, type InterestStatement,
+} from './investmentIncome';
+import { decideEic, eicForIncome, type EicAnswers, type EicDecision } from './earnedIncomeCredit';
 
 export interface W2 {
   /** Whose W-2: only joint returns have a spouse's. */
@@ -54,6 +60,8 @@ export interface TaxInput {
   /** Someone else can claim the taxpayer (or spouse) as a dependent. */
   canBeClaimedAsDependent: boolean;
   w2s: W2[];
+  interest?: InterestStatement[];
+  dividends?: DividendStatement[];
   /** Answers for the earned income credit; left out until they settle it. */
   eic?: EicAnswers;
   /**
@@ -61,11 +69,29 @@ export interface TaxInput {
    * Form 1040 is. The download uses this; the on-screen estimate keeps cents.
    */
   wholeDollars?: boolean;
+  /**
+   * Schedule B is attached, so its total is the sum of the whole-dollar
+   * amounts listed on it, not the rounded sum of the cents.
+   */
+  listPayers?: boolean;
 }
 
 /** The amounts behind the lines, in dollars, for filling in the forms. */
 export interface EstimateDetail {
   wages: number;
+  /** 1040 lines 2a, 2b, 3a, 3b and 7a. */
+  taxExemptInterest: number;
+  interest: number;
+  qualifiedDividends: number;
+  dividends: number;
+  capitalGains: number;
+  agi: number;
+  /** Tax withheld on 1099s (line 25b). */
+  withheldOn1099s: number;
+  /** Form 8960 lines 14, 15 and 17. */
+  netInvestmentThreshold: number;
+  overInvestmentThreshold: number;
+  netInvestmentTax: number;
   standardDeduction: number;
   seniorStart: number;
   seniorReduction: number;
@@ -191,7 +217,8 @@ export function incomeTaxCents(taxableCents: number, brackets: Brackets): { taxC
 }
 
 const NOT_INCLUDED = [
-  'Income other than W-2 wages: interest, dividends, capital gains, self-employment or 1099 income, unemployment, retirement distributions, Social Security benefits',
+  'Income other than W-2 wages, interest and dividends: sales of stock or property, self-employment or other 1099 income, unemployment, retirement distributions, Social Security benefits',
+  'Savings from other 1099 boxes: the foreign tax credit, the deduction for section 199A dividends, early withdrawal penalties and bond premium',
   'Adjustments and itemized deductions: IRA, HSA, student loan interest; mortgage interest, state and local taxes, charity',
   'The 2025-2028 deductions for tips, overtime and car loan interest',
   'Education credits, child and dependent care credit, saver\'s credit',
@@ -216,6 +243,19 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   if (numbers.some(n => !Number.isFinite(n) || n < 0)) {
     return { ok: false, refusal: 'Every W-2 box must be a number of zero or more.' };
   }
+  const interestForms = input.interest ?? [];
+  const dividendForms = input.dividends ?? [];
+  const boxes1099 = [
+    ...interestForms.flatMap(f => [f.interest, f.treasury, f.federalWithheld, f.taxExempt]),
+    ...dividendForms.flatMap(f => [f.ordinary, f.qualified, f.capitalGain, f.federalWithheld, f.exemptInterest]),
+  ];
+  if (boxes1099.some(n => !Number.isFinite(n) || n < 0)) {
+    return { ok: false, refusal: 'Every 1099 box must be a number of zero or more.' };
+  }
+  const tooQualified = dividendForms.find(f => cents(f.qualified) > cents(f.ordinary));
+  if (tooQualified) {
+    return { ok: false, refusal: `${tooQualified.payer || 'A 1099-DIV'}: qualified dividends (box 1b) are part of ordinary dividends (box 1a), so they cannot be more. Check both boxes.` };
+  }
   if (![input.qualifyingChildren, input.otherDependents].every(n => Number.isInteger(n) && n >= 0)) {
     return { ok: false, refusal: 'The numbers of children and other dependents must be whole numbers.' };
   }
@@ -229,8 +269,29 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   // --- Income -------------------------------------------------------------
   const wagesCents = sum(w => w.wages);
   lines.push({ form: '1040 line 1a', label: 'Wages (W-2 box 1)', amount: dollars(wagesCents), kind: 'income', how: `${input.w2s.length} W-2${input.w2s.length > 1 ? 's' : ''}.` });
-  const agiCents = wagesCents;
-  lines.push({ form: '1040 line 11a', label: 'Adjusted gross income', amount: dollars(agiCents), kind: 'subtotal', how: 'Wages only; no other income or adjustments are included.' });
+  const total = <T,>(forms: T[], pick: (form: T) => number, listed = false) =>
+    round(forms.reduce((all, form) => all + (listed && input.listPayers ? round(cents(pick(form))) : cents(pick(form))), 0));
+  const interestCents = total(interestForms, f => f.interest + f.treasury, true);
+  const dividendCents = total(dividendForms, f => f.ordinary, true);
+  const qualifiedCents = Math.min(dividendCents, total(dividendForms, f => f.qualified));
+  const capitalGainCents = total(dividendForms, f => f.capitalGain);
+  const taxExemptCents = round([...interestForms.map(f => f.taxExempt), ...dividendForms.map(f => f.exemptInterest)].reduce((all, n) => all + cents(n), 0));
+  const withheld1099Cents = round([...interestForms, ...dividendForms].reduce((all, f) => all + cents(f.federalWithheld), 0));
+  const investmentCents = interestCents + dividendCents + capitalGainCents;
+  if (taxExemptCents > 0) lines.push({ form: '1040 line 2a', label: 'Tax-exempt interest (not taxed)', amount: dollars(taxExemptCents), kind: 'income', how: 'Reported, but not added to your income.' });
+  if (interestCents > 0) lines.push({ form: '1040 line 2b', label: 'Taxable interest', amount: dollars(interestCents), kind: 'income', how: '1099-INT boxes 1 and 3.' });
+  if (dividendCents > 0) {
+    lines.push({
+      form: '1040 line 3b', label: 'Ordinary dividends', amount: dollars(dividendCents), kind: 'income',
+      how: `1099-DIV box 1a.${qualifiedCents > 0 ? ` $${dollars(qualifiedCents).toLocaleString()} of it is qualified (line 3a) and taxed at a lower rate.` : ''}`,
+    });
+  }
+  if (capitalGainCents > 0) lines.push({ form: '1040 line 7a', label: 'Capital gain distributions', amount: dollars(capitalGainCents), kind: 'income', how: '1099-DIV box 2a, taxed at a lower rate.' });
+  const agiCents = wagesCents + investmentCents;
+  lines.push({
+    form: '1040 line 11a', label: 'Adjusted gross income', amount: dollars(agiCents), kind: 'subtotal',
+    how: investmentCents > 0 ? 'Wages, taxable interest, ordinary dividends and capital gain distributions.' : 'Wages only; no other income or adjustments are included.',
+  });
 
   // --- Deductions ---------------------------------------------------------
   const people: Person[] = [input.taxpayer, ...(joint && input.spouse ? [input.spouse] : [])];
@@ -282,8 +343,21 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   lines.push({ form: '1040 line 15', label: 'Taxable income', amount: dollars(taxableCents), kind: 'subtotal' });
 
   // --- Tax ----------------------------------------------------------------
-  const { taxCents: exactTaxCents, how: taxHow } = incomeTaxCents(taxableCents, bracketsFor(table, input.filingStatus));
-  const taxCents = round(exactTaxCents);
+  const brackets = bracketsFor(table, input.filingStatus);
+  const plain = incomeTaxCents(taxableCents, brackets);
+  let taxCents = round(plain.taxCents);
+  let taxHow = plain.how;
+  const preferredCents = qualifiedCents + capitalGainCents;
+  if (preferredCents > 0 && taxableCents > 0) {
+    const split = preferredTaxCents(taxableCents, preferredCents, table, input.filingStatus, c => incomeTaxCents(c, brackets).taxCents, round);
+    taxCents = split.tax;
+    const at = [['0%', split.zeroRate], ['15%', split.fifteenRate], ['20%', split.twentyRate]] as const;
+    taxHow = `Qualified dividends and capital gain are taxed separately: ${at.filter(([, c]) => c > 0).map(([rate, c]) => `$${dollars(c).toLocaleString()} at ${rate}`).join(', ')}; the rest at the ordinary rates (Qualified Dividends and Capital Gain Tax Worksheet).`;
+  }
+  const minimumTax = minimumTaxCents({ agi: agiCents, taxable: taxableCents, preferred: preferredCents, regularTax: taxCents, table, status: input.filingStatus });
+  if (roundToDollarCents(minimumTax) > 0) {
+    return { ok: false, refusal: 'With this much dividend income you would owe the alternative minimum tax (Form 6251), which is not worked out here. Use a tax professional or full tax software for this return.' };
+  }
   lines.push({ form: '1040 line 16', label: 'Income tax', amount: dollars(taxCents), kind: 'tax', how: taxHow });
 
   // --- Excess Social Security (used by Part II-B below) --------------------
@@ -308,7 +382,12 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   const dependents = input.qualifyingChildren + input.otherDependents;
   const eicTable = table.earnedIncomeCredit;
   // Any dependent may turn out to be a qualifying child for this credit.
-  const mayQualifyForEic = agiCents > 0 && dollars(agiCents) < eicTable.incomeLimit[joint ? 'joint' : 'other'][Math.min(3, dependents)];
+  const tooMuchInvestment = dollars(investmentCents + taxExemptCents) > eicTable.investmentIncomeLimit;
+  const withinEicIncome = wagesCents > 0 && dollars(agiCents) < eicTable.incomeLimit[joint ? 'joint' : 'other'][Math.min(3, dependents)];
+  const mayQualifyForEic = withinEicIncome && !tooMuchInvestment;
+  if (withinEicIncome && tooMuchInvestment) {
+    notes.push(`Earned income credit: not available, because your interest, dividends and capital gain are over $${eicTable.investmentIncomeLimit.toLocaleString()}.`);
+  }
   const eicDecision: EicDecision = decideEic(input.filingStatus, dependents, input.eic);
   let eicCents = 0;
   let eicChildren = 0;
@@ -321,7 +400,7 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       notes.push(`Earned income credit: not included. ${eicDecision.reason}`);
     } else {
       eicChildren = eicDecision.children;
-      eicCents = cents(eicAmount(dollars(wagesCents), eicChildren, joint, eicTable));
+      eicCents = cents(eicForIncome(dollars(wagesCents), dollars(agiCents), eicChildren, joint, eicTable));
       if (eicCents === 0) notes.push('Earned income credit: your income is above the limit for the number of qualifying children.');
     }
   }
@@ -403,12 +482,27 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   const regularMedicareCents = round(Math.round(medicareWagesCents * MEDICARE_RATE));
   const additionalMedicareWithheldCents = Math.max(0, medicareWithheldCents - regularMedicareCents);
 
-  const totalTaxCents = taxCents - nonrefundableCents + additionalMedicareCents;
+  // --- Net investment income tax (Form 8960) ------------------------------
+  const investmentThreshold = NET_INVESTMENT_THRESHOLD[input.filingStatus];
+  const overInvestmentCents = Math.max(0, agiCents - cents(investmentThreshold));
+  const netInvestmentTaxCents = round(Math.round(Math.min(investmentCents, overInvestmentCents) * NET_INVESTMENT_RATE));
+  if (netInvestmentTaxCents > 0) {
+    lines.push({
+      form: input.year >= 2026 ? 'Schedule 2 line 6' : 'Schedule 2 line 12',
+      label: 'Net investment income tax', amount: dollars(netInvestmentTaxCents), kind: 'tax',
+      how: `3.8% of your investment income, or of your income above $${investmentThreshold.toLocaleString()} if that is less.`,
+    });
+  }
+
+  const totalTaxCents = taxCents - nonrefundableCents + additionalMedicareCents + netInvestmentTaxCents;
   lines.push({ form: input.year >= 2026 ? '1040 line 24a' : '1040 line 24', label: 'Total tax', amount: dollars(totalTaxCents), kind: 'subtotal' });
 
   // --- Payments -----------------------------------------------------------
   const withheldCents = sum(w => w.federalWithheld);
   lines.push({ form: '1040 line 25a', label: 'Federal income tax withheld (W-2 box 2)', amount: dollars(withheldCents), kind: 'payment' });
+  if (withheld1099Cents > 0) {
+    lines.push({ form: '1040 line 25b', label: 'Federal income tax withheld (1099 box 4)', amount: dollars(withheld1099Cents), kind: 'payment' });
+  }
   if (additionalMedicareWithheldCents > 0) {
     lines.push({ form: '1040 line 25c', label: 'Additional Medicare Tax withheld', amount: dollars(additionalMedicareWithheldCents), kind: 'payment', how: 'Medicare tax withheld above 1.45% of Medicare wages (Form 8959).' });
   }
@@ -423,7 +517,7 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       how: `From the IRS Earned Income Credit Table: ${eicChildren === 0 ? 'no' : eicChildren >= 3 ? '3 or more' : eicChildren} qualifying ${eicChildren === 1 ? 'child' : 'children'}.`,
     });
   }
-  const totalPaymentsCents = withheldCents + additionalMedicareWithheldCents + excessSsCents + refundableCents + eicCents;
+  const totalPaymentsCents = withheldCents + withheld1099Cents + additionalMedicareWithheldCents + excessSsCents + refundableCents + eicCents;
   lines.push({ form: '1040 line 33', label: 'Total payments', amount: dollars(totalPaymentsCents), kind: 'subtotal' });
   const resultCents = totalPaymentsCents - totalTaxCents;
   lines.push({
@@ -449,6 +543,9 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       notes.push(`${name}: box 6 ($${w.medicareWithheld.toLocaleString()}) is not what 1.45% of box 5 gives ($${dollars(expectedMedicare).toLocaleString()} expected). Check the numbers were copied correctly.`);
     }
   });
+  if (!joint && dollars(investmentCents) > KIDDIE_TAX_LIMIT) {
+    notes.push(`If you were under 18, or under 24 and a full-time student, investment income above $${KIDDIE_TAX_LIMIT.toLocaleString()} may be taxed at your parents' rate (Form 8615), which is not worked out here.`);
+  }
   if (eicCents + refundableCents > 0) {
     if (input.year >= 2026) {
       notes.push('For 2026 the IRS is adding Schedule 3-A, which can reduce the refunded part of the earned income credit and the additional child tax credit depending on citizenship or immigration status. It is still a draft and is not applied here.');
@@ -465,6 +562,16 @@ export function estimateFederalTax(input: TaxInput): Estimate {
     totalPayments: dollars(totalPaymentsCents),
     detail: {
       wages: dollars(wagesCents),
+      taxExemptInterest: dollars(taxExemptCents),
+      interest: dollars(interestCents),
+      qualifiedDividends: dollars(qualifiedCents),
+      dividends: dollars(dividendCents),
+      capitalGains: dollars(capitalGainCents),
+      agi: dollars(agiCents),
+      withheldOn1099s: dollars(withheld1099Cents),
+      netInvestmentThreshold: investmentThreshold,
+      overInvestmentThreshold: dollars(overInvestmentCents),
+      netInvestmentTax: dollars(netInvestmentTaxCents),
       standardDeduction: dollars(standardCents),
       seniorStart: table.seniorDeduction ? (joint ? table.seniorDeduction.phaseOutStart.joint : table.seniorDeduction.phaseOutStart.other) : 0,
       seniorReduction: dollars(seniorReductionCents),

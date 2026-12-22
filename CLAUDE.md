@@ -224,6 +224,15 @@ inside every box. `buildReturn` refuses with reasons when a line would be wrong 
 SSNs and bank details stay in component state: never send or store them. The 2026 refundable child
 credit and earned income credit are refused until the IRS publishes Schedule 3-A in final form (only a draft on 2026-12-22).
 
+**Interest and dividends** (`lib/tax/investmentIncome.ts`, `InvestmentIncome.tsx`): typed from 1099-INT and
+1099-DIV. Qualified dividends and capital gain go through the line 16 worksheet; Form 8960 has its own threshold for
+a surviving spouse (250,000, not Form 8959's 200,000); a return that would owe alternative minimum tax is refused.
+`taxInvestment.test.ts` holds the worksheet and Form 6251 copied out line by line and compares them on random returns:
+keep that copy independent of the engine. When Schedule B is attached its totals are the sums of the whole-dollar
+rows (`listPayers`), otherwise cents are added first. **Form lines mean different incomes**: Schedules 1-A and 8812
+line 1 take all income, 8812 line 18a and the earned income credit take wages. The foreign account question is asked
+on every return, because an account abroad needs Schedule B even with no interest.
+
 **Earned income credit** (`lib/tax/earnedIncomeCredit.ts`, `EarnedIncomeQuestions.tsx`): who may claim
 follows the line 27a instructions as yes/no questions, and an unanswered one leaves the credit **out**
 (a wrong claim can bar someone for 2-10 years). The amount is the printed EIC Table: the formula at the

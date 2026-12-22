@@ -12,9 +12,10 @@
 
 import { estimateFederalTax, type EstimateDetail, type TaxInput } from './federalEstimate';
 import { FEDERAL_YEARS } from './federalTables';
+import { KIDDIE_TAX_LIMIT, SCHEDULE_B_LIMIT } from './investmentIncome';
 import formFields from './formFields.json';
 
-export type FormId = 'f1040' | 'f1040s1a' | 'f1040s2' | 'f1040s3' | 'f1040sei' | 'f1040s8' | 'f8959';
+export type FormId = 'f1040' | 'f1040s1a' | 'f1040s2' | 'f1040s3' | 'f1040sb' | 'f1040sei' | 'f1040s8' | 'f8959' | 'f8960';
 
 export interface PersonDetails {
   firstName: string;
@@ -64,7 +65,17 @@ export interface FilingDetails {
   eicDeniedBefore: 'yes' | 'no' | '';
   /** Head of household while married: lived apart for the last 6 months (or legally separated). */
   marriedLivingApart: boolean;
-  confirmations: { onlyW2Income: boolean; spouseNotItemizing: boolean };
+  /** Schedule B Part III. A foreign account needs the schedule even with no interest. */
+  foreignAccount: 'yes' | 'no' | '';
+  /** Required to file FinCEN Form 114, and where the accounts are. */
+  fbarRequired: 'yes' | 'no' | '';
+  foreignCountries: string;
+  foreignTrust: 'yes' | 'no' | '';
+  /** The 1099s have amounts in boxes this page has no line for. */
+  otherBoxes: 'yes' | 'no' | '';
+  /** Investment income over the Form 8615 limit: young enough for a parent's rate to apply. */
+  underParentsRate: 'yes' | 'no' | '';
+  confirmations: { onlyW2Income: boolean; spouseNotItemizing: boolean; heldShares: boolean };
 }
 
 export const emptyPerson = (): PersonDetails => ({ firstName: '', lastName: '', ssn: '', occupation: '' });
@@ -73,7 +84,8 @@ export const emptyFilingDetails = (): FilingDetails => ({
   dependents: [], qualifyingPersonName: '', digitalAssets: '', workAuthorised: { you: '', spouse: '' },
   directDeposit: { routing: '', account: '', type: '' },
   eicDeniedBefore: '', marriedLivingApart: false,
-  confirmations: { onlyW2Income: false, spouseNotItemizing: false },
+  foreignAccount: '', fbarRequired: '', foreignCountries: '', foreignTrust: '', otherBoxes: '', underParentsRate: '',
+  confirmations: { onlyW2Income: false, spouseNotItemizing: false, heldShares: false },
 });
 
 export interface FilledForm {
@@ -123,9 +135,21 @@ export const meetsEicAge = (person: DependentDetails, taxYear: number): boolean 
 
 const MAX_DEPENDENTS = 4;
 
+/** Rows printed on Schedule B lines 1 and 5. */
+const INTEREST_ROWS = 14;
+const DIVIDEND_ROWS = 15;
+
+const payersOf = (input: TaxInput) => ({
+  interest: (input.interest ?? []).map(f => ({ payer: f.payer.trim(), amount: f.interest + f.treasury })).filter(f => f.amount > 0),
+  dividends: (input.dividends ?? []).map(f => ({ payer: f.payer.trim(), amount: f.ordinary })).filter(f => f.amount > 0),
+});
+const totalOf = (rows: Array<{ amount: number }>) => Math.round(rows.reduce((sum, row) => sum + row.amount * 100, 0)) / 100;
+
 export function buildReturn(input: TaxInput, details: FilingDetails): BuiltReturn {
   const problems: string[] = [];
-  const estimate = estimateFederalTax({ ...input, wholeDollars: true });
+  const payers = payersOf(input);
+  const needsScheduleB = totalOf(payers.interest) > SCHEDULE_B_LIMIT || totalOf(payers.dividends) > SCHEDULE_B_LIMIT || details.foreignAccount === 'yes';
+  const estimate = estimateFederalTax({ ...input, wholeDollars: true, listPayers: needsScheduleB });
   if (!estimate.ok) return { ok: false, problems: [estimate.refusal] };
   const { year, filingStatus: status } = input;
   const maps = (formFields as Record<string, unknown>)[String(year)];
@@ -181,9 +205,34 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
       problems.push('Answer the citizenship or work authorization question.');
     }
   }
-  if (!details.confirmations.onlyW2Income) problems.push('Confirm that these W-2s are all your income and that you take the standard deduction.');
+  if (!details.confirmations.onlyW2Income) problems.push('Confirm that what you entered is all your income and that you take the standard deduction.');
   if (separate && !details.confirmations.spouseNotItemizing) {
     problems.push('Confirm that your spouse is not itemizing deductions; if they are, you cannot take the standard deduction.');
+  }
+
+  // --- Interest, dividends and foreign accounts ------------------------------
+  if (details.foreignAccount === '' || details.foreignTrust === '') problems.push('Answer the questions about foreign accounts and foreign trusts.');
+  if (details.foreignTrust === 'yes') problems.push('A foreign trust usually needs Form 3520 and other rules that are not covered here.');
+  if (details.foreignAccount === 'yes') {
+    if (details.fbarRequired === '') problems.push('Say whether you must file FinCEN Form 114 (FBAR) for your foreign accounts.');
+    if (details.fbarRequired === 'yes' && !details.foreignCountries.trim()) problems.push('Enter the country or countries where your foreign accounts are.');
+    if (details.foreignCountries.trim().length > 45) problems.push('The list of foreign countries is too long for Schedule B; a separate statement is not produced yet.');
+  }
+  if ((input.interest ?? []).length + (input.dividends ?? []).length > 0) {
+    if (details.otherBoxes === '') problems.push('Say whether your 1099s have amounts in the boxes this page does not cover.');
+    if (details.otherBoxes === 'yes') problems.push('Your 1099s have amounts in boxes that need forms not covered here, such as Schedule D or Form 6251.');
+  }
+  if (d.qualifiedDividends > 0 && !details.confirmations.heldShares) problems.push('Confirm that you held the shares long enough for the dividends to be qualified.');
+  if (!joint && d.interest + d.dividends + d.capitalGains > KIDDIE_TAX_LIMIT) {
+    if (details.underParentsRate === '') problems.push('Answer the question about your age and support.');
+    if (details.underParentsRate === 'yes') problems.push('Your investment income may be taxed at your parents\' rate, which needs Form 8615. It is not covered here.');
+  }
+  if (needsScheduleB) {
+    if ([...payers.interest, ...payers.dividends].some(f => !f.payer)) problems.push('Enter the payer\'s name on each 1099. Schedule B lists them.');
+    if ([...payers.interest, ...payers.dividends].some(f => f.payer.length > 60)) problems.push('A payer\'s name is too long for Schedule B. Shorten it.');
+    if (payers.interest.length > INTEREST_ROWS || payers.dividends.length > DIVIDEND_ROWS) {
+      problems.push(`Schedule B has room for ${INTEREST_ROWS} payers of interest and ${DIVIDEND_ROWS} of dividends. A continuation statement is not produced yet.`);
+    }
   }
 
   // --- Situations the forms need more for ------------------------------------
@@ -244,8 +293,9 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   const everything = [
     details.you, ...(joint || separate ? [details.spouse] : []), ...details.dependents,
   ].flatMap(p => [p.firstName, p.lastName, 'occupation' in p ? p.occupation : p.relationship]);
+  everything.push(details.foreignCountries, ...payers.interest.map(f => f.payer), ...payers.dividends.map(f => f.payer));
   if (![...everything, details.street, details.apt, details.city, details.qualifyingPersonName].every(printable)) {
-    problems.push('Some text uses letters the IRS form cannot print. Use the spelling on the Social Security card.');
+    problems.push('Some text uses letters the IRS form cannot print. For names, use the spelling on the Social Security card.');
   }
   if (problems.length > 0) return { ok: false, problems };
 
@@ -256,20 +306,27 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   const header = { name: joint ? `${full(details.you)} & ${full(details.spouse)}` : full(details.you), ssn: dashed(ssn) };
 
   const taxAfterCredits = d.tax - d.nonrefundable;
-  const withheldTotal = d.withheld + d.additionalMedicareWithheld;
+  const withheldTotal = d.withheld + d.withheldOn1099s + d.additionalMedicareWithheld;
+  const otherTaxes = d.additionalMedicare + d.netInvestmentTax;
   const otherPayments = d.eic + d.refundable + d.excessSocialSecurity;
   const deductions = d.standardDeduction + d.seniorTotal;
   const balance = d.totalPayments - d.totalTax;
 
   const lines: Record<string, number> = {
-    '1a': d.wages, '1z': d.wages, '9': d.wages, '11a': d.wages, '11b': d.wages,
+    '1a': d.wages, '1z': d.wages, '9': d.agi, '11a': d.agi, '11b': d.agi,
     '12e': d.standardDeduction, '14': deductions, '15': d.taxable, '16': d.tax, '18': d.tax, '22': taxAfterCredits,
     '25a': d.withheld, '25d': withheldTotal, '33': d.totalPayments,
     ...(year >= 2026 ? { '24a': d.totalTax, '24c': d.totalTax } : { '24': d.totalTax }),
   };
   if (d.seniorTotal > 0) lines[year >= 2026 ? '13a' : '13b'] = d.seniorTotal;
   if (d.nonrefundable > 0) { lines['19'] = d.nonrefundable; lines['21'] = d.nonrefundable; }
-  if (d.additionalMedicare > 0) lines['23'] = d.additionalMedicare;
+  if (otherTaxes > 0) lines['23'] = otherTaxes;
+  if (d.taxExemptInterest > 0) lines['2a'] = d.taxExemptInterest;
+  if (d.interest > 0) lines['2b'] = d.interest;
+  if (d.qualifiedDividends > 0) lines['3a'] = d.qualifiedDividends;
+  if (d.dividends > 0) lines['3b'] = d.dividends;
+  if (d.capitalGains > 0) lines['7a'] = d.capitalGains;
+  if (d.withheldOn1099s > 0) lines['25b'] = d.withheldOn1099s;
   if (d.additionalMedicareWithheld > 0) lines['25c'] = d.additionalMedicareWithheld;
   if (d.eic > 0) lines['27a'] = d.eic;
   if (d.refundable > 0) lines['28'] = d.refundable;
@@ -288,6 +345,8 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   const checks: string[] = [status, 'digitalNo', 'designeeNo'];
   if (details.mainHomeInUs) checks.push('usHome');
   if (d.eicTick27c) checks.push('noEic');
+  // Capital gain distributions alone do not need Schedule D (line 7a, Exception 1).
+  if (d.capitalGains > 0) checks.push('noScheduleD');
   if (status === 'head_of_household' && details.marriedLivingApart) checks.push('separated');
   if (joint) {
     text.spouseFirst = details.spouse.firstName.trim();
@@ -325,26 +384,45 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
 
   // --- Schedules, in the IRS attachment order -------------------------------
   if (d.seniorTotal > 0) {
-    const over = Math.max(0, d.wages - d.seniorStart);
+    const over = Math.max(0, d.agi - d.seniorStart);
     const you = input.taxpayer.age65OrOlder ? d.seniorEach : 0;
     const spouse = joint && input.spouse?.age65OrOlder ? d.seniorEach : 0;
-    const part = [d.wages, d.seniorStart, over, d.seniorReduction, d.seniorEach, you, spouse, d.seniorTotal, d.seniorTotal];
+    const part = [d.agi, d.seniorStart, over, d.seniorReduction, d.seniorEach, you, spouse, d.seniorTotal, d.seniorTotal];
     const numbers = year >= 2026
       ? ['37', '38', '39', '40', '41', '42a', '42b', '43', '44']
       : ['31', '32', '33', '34', '35', '36a', '36b', '37', '38'];
-    const s1a: Record<string, number> = { '1': d.wages, '3': d.wages };
+    const s1a: Record<string, number> = { '1': d.agi, '3': d.agi };
     numbers.forEach((line, i) => { if (part[i] > 0) s1a[line] = part[i]; });
     forms.push({ id: 'f1040s1a', title: 'Schedule 1-A', lines: s1a, text: header, checks: [] });
   }
-  if (d.additionalMedicare > 0) {
-    const amount = d.additionalMedicare;
-    forms.push({
-      id: 'f1040s2', title: 'Schedule 2', text: header, checks: [],
-      lines: year >= 2026 ? { '17b': amount, '17d': amount, '20': amount, '21': amount } : { '11': amount, '21': amount },
-    });
+  if (otherTaxes > 0) {
+    const medicare = d.additionalMedicare;
+    const investment = d.netInvestmentTax;
+    const s2: Record<string, number> = { '21': otherTaxes };
+    if (medicare > 0) Object.assign(s2, year >= 2026 ? { '17b': medicare, '17d': medicare, '20': medicare } : { '11': medicare });
+    if (investment > 0) Object.assign(s2, year >= 2026 ? { '6': investment, '15': investment } : { '12': investment });
+    forms.push({ id: 'f1040s2', title: 'Schedule 2', text: header, checks: [], lines: s2 });
   }
   if (d.excessSocialSecurity > 0) {
     forms.push({ id: 'f1040s3', title: 'Schedule 3', text: header, checks: [], lines: { '11': d.excessSocialSecurity, '15': d.excessSocialSecurity } });
+  }
+  if (needsScheduleB) {
+    const sb: Record<string, string> = { ...header };
+    const list = (rows: typeof payers.interest, name: string) => rows.forEach((row, i) => {
+      sb[`${name}${i + 1}`] = row.payer;
+      sb[`${name}Amount${i + 1}`] = Math.floor((Math.round(row.amount * 100) + 50) / 100).toLocaleString('en-US');
+    });
+    list(payers.interest, 'int');
+    list(payers.dividends, 'div');
+    const sbChecks = [details.foreignAccount === 'yes' ? 'foreignYes' : 'foreignNo', 'trustNo'];
+    if (details.foreignAccount === 'yes') {
+      sbChecks.push(details.fbarRequired === 'yes' ? 'fbarYes' : 'fbarNo');
+      if (details.fbarRequired === 'yes') sb.country = details.foreignCountries.trim();
+    }
+    const sbLines: Record<string, number> = {};
+    if (d.interest > 0) Object.assign(sbLines, { '2': d.interest, '4': d.interest });
+    if (d.dividends > 0) sbLines['6'] = d.dividends;
+    forms.push({ id: 'f1040sb', title: 'Schedule B', lines: sbLines, text: sb, checks: sbChecks });
   }
   if (d.eic > 0 && eicChildren.length > 0) {
     const sei: Record<string, string> = { ...header };
@@ -369,7 +447,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   if (input.qualifyingChildren + input.otherDependents > 0 && d.childCreditAfterPhaseOut > 0) {
     const { perChild, refundablePerChild, otherDependent } = FEDERAL_YEARS[year].childTaxCredit;
     const s8: Record<string, number> = {
-      '1': d.wages, '3': d.wages,
+      '1': d.agi, '3': d.agi,
       '4': input.qualifyingChildren, '5': input.qualifyingChildren * perChild,
       '6': input.otherDependents, '7': input.otherDependents * otherDependent,
       '8': input.qualifyingChildren * perChild + input.otherDependents * otherDependent,
@@ -404,6 +482,17 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
         '22': d.additionalMedicareWithheld, '24': d.additionalMedicareWithheld,
       },
     });
+  }
+  if (d.netInvestmentTax > 0) {
+    const investment = d.interest + d.dividends + d.capitalGains;
+    const f8960: Record<string, number> = {
+      '8': investment, '12': investment, '13': d.agi, '14': d.netInvestmentThreshold, '15': d.overInvestmentThreshold,
+      '16': Math.min(investment, d.overInvestmentThreshold), '17': d.netInvestmentTax,
+    };
+    if (d.interest > 0) f8960['1'] = d.interest;
+    if (d.dividends > 0) f8960['2'] = d.dividends;
+    if (d.capitalGains > 0) Object.assign(f8960, { '5a': d.capitalGains, '5d': d.capitalGains });
+    forms.push({ id: 'f8960', title: 'Form 8960', text: header, checks: [], lines: f8960 });
   }
   return { ok: true, year, forms, refundOrOwed: estimate.refundOrOwed };
 }
