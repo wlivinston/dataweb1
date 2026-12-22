@@ -233,6 +233,15 @@ rows (`listPayers`), otherwise cents are added first. **Form lines mean differen
 line 1 take all income, 8812 line 18a and the earned income credit take wages. The foreign account question is asked
 on every return, because an account abroad needs Schedule B even with no interest.
 
+**Tips and overtime** (`lib/tax/tipsOvertime.ts`, `tipsOvertimeDrafts.ts`, `TipsOvertime.tsx`): Schedule 1-A Parts II and
+III. **What counts differs by year**: for 2025 the W-2 does not separate them (tips from box 7, box 14 or tip reports;
+overtime by the instructions' fractions, since only the "half" of time and a half counts), while from 2026 only W-2 box 12
+codes TP and TT count, never the user's records. Each year has its own fields, so changing the year cannot turn one into
+the other. Left out until the questions are answered; unreported or allocated tips are refused (Form 4137). The reduction
+is $100 per **full** $1,000 over (the child credit counts part of a thousand). Form 6251 adds back the senior deduction
+but not these. The 2026 form lists employers (name, EIN), so line 5 is the sum of whole-dollar rows. Box 4 is 6.2% of
+boxes 3 **and 7**.
+
 **Earned income credit** (`lib/tax/earnedIncomeCredit.ts`, `EarnedIncomeQuestions.tsx`): who may claim
 follows the line 27a instructions as yes/no questions, and an unanswered one leaves the credit **out**
 (a wrong claim can bar someone for 2-10 years). The amount is the printed EIC Table: the formula at the

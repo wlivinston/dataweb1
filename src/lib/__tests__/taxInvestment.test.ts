@@ -117,7 +117,7 @@ describe('against the IRS worksheets, line by line', () => {
       const regular = worksheet(taxable, preferred, table.capitalGains.zeroUpTo[key], table.capitalGains.fifteenUpTo[key], tax)
       const mine = preferredTaxCents(taxable * 100, preferred * 100, table, status, c => incomeTaxCents(c, table.brackets[key]).taxCents, c => c).tax / 100
       const amt = form6251(agi, taxable, preferred, regular, year, status)
-      const mineAmt = minimumTaxCents({ agi: agi * 100, taxable: taxable * 100, preferred: preferred * 100, regularTax: Math.round(regular * 100), table, status }) / 100
+      const mineAmt = minimumTaxCents({ agi: agi * 100, tipsAndOvertime: 0, taxable: taxable * 100, preferred: preferred * 100, regularTax: Math.round(regular * 100), table, status }) / 100
       if (amt > 0) owed++
       if (Math.abs(regular - mine) > 0.011 || Math.abs(amt - mineAmt) > 0.011) wrong.push([year, status, agi, preferred, regular, mine, amt, mineAmt])
     }
@@ -128,7 +128,7 @@ describe('against the IRS worksheets, line by line', () => {
   // The example printed in the Form 6251 instructions: a separate return with
   // line 4 of 920,350 enters 925,350. No exemption is left: 28% x 925,350 - 2,391.
   it('adds back the separate-return amount as the instructions show', () => {
-    expect(minimumTaxCents({ agi: 92_035_000, taxable: 0, preferred: 0, regularTax: 0, table: FEDERAL_YEARS[2025], status: 'married_separate' })).toBe(25_670_700)
+    expect(minimumTaxCents({ agi: 92_035_000, tipsAndOvertime: 0, taxable: 0, preferred: 0, regularTax: 0, table: FEDERAL_YEARS[2025], status: 'married_separate' })).toBe(25_670_700)
   })
 })
 
@@ -139,7 +139,7 @@ describe('the alternative minimum tax', () => {
     expect(refusal({ w2s: [w2(30_000)], dividends: [div(900_000, 900_000)] })).toContain('alternative minimum tax')
     // The dividends are taxed the same in both, so only the ordinary part differs:
     // 34,100 at 0%, 485,050 at 15% and 380,850 at 20% is 148,927.50.
-    expect(minimumTaxCents({ agi: 93_000_000, taxable: 91_425_000, preferred: 90_000_000, regularTax: 147_500 + 14_892_750, table: FEDERAL_YEARS[2025], status: 'single' })).toBe(315_625)
+    expect(minimumTaxCents({ agi: 93_000_000, tipsAndOvertime: 0, taxable: 91_425_000, preferred: 90_000_000, regularTax: 147_500 + 14_892_750, table: FEDERAL_YEARS[2025], status: 'single' })).toBe(315_625)
   })
 
   it('never blocks a return with wages alone, whatever the income', () => {

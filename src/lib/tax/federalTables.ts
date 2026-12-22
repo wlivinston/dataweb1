@@ -24,6 +24,10 @@ export interface FederalYear {
   additionalStandardDeduction: { married: number; unmarried: number };
   /** Enhanced deduction for seniors (2025-2028), per person aged 65+. */
   seniorDeduction: { perPerson: number; phaseOutStart: { joint: number; other: number }; phaseOutRate: number } | null;
+  /** Schedule 1-A Part II: tips. The reduction is per whole $1,000 over the start. */
+  tipsDeduction: { maximum: { joint: number; other: number }; phaseOutStart: { joint: number; other: number }; perThousand: number };
+  /** Schedule 1-A Part III: overtime, the same way. */
+  overtimeDeduction: FederalYear['tipsDeduction'];
   childTaxCredit: { perChild: number; refundablePerChild: number; otherDependent: number; phaseOutStart: { joint: number; other: number } };
   /** Social Security (OASDI) wage base. */
   socialSecurityWageBase: number;
@@ -66,6 +70,8 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
     standardDeduction: { single: 15_750, married_joint: 31_500, married_separate: 15_750, head_of_household: 23_625 },
     additionalStandardDeduction: { married: 1_600, unmarried: 2_000 },
     seniorDeduction: { perPerson: 6_000, phaseOutStart: { joint: 150_000, other: 75_000 }, phaseOutRate: 0.06 },
+    tipsDeduction: { maximum: { joint: 25_000, other: 25_000 }, phaseOutStart: { joint: 300_000, other: 150_000 }, perThousand: 100 },
+    overtimeDeduction: { maximum: { joint: 25_000, other: 12_500 }, phaseOutStart: { joint: 300_000, other: 150_000 }, perThousand: 100 },
     childTaxCredit: { perChild: 2_200, refundablePerChild: 1_700, otherDependent: 500, phaseOutStart: { joint: 400_000, other: 200_000 } },
     socialSecurityWageBase: 176_100,
     earnedIncomeCredit: {
@@ -94,6 +100,7 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
       'Social Security wage base: SSA Contribution and Benefit Base ($176,100)',
       'Tax Table and Earned Income Credit Table: Publication 1040 (2025); who may claim: Form 1040 instructions (2025), line 27a',
       'Interest and dividends: Form 1040 instructions (2025), lines 2a to 7b and the Qualified Dividends and Capital Gain Tax Worksheet; Form 8960 and Form 6251 (2025) with their instructions',
+      'Tips and overtime: Schedule 1-A (2025) Parts II and III and its instructions',
     ],
   },
   2026: {
@@ -107,6 +114,8 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
     standardDeduction: { single: 16_100, married_joint: 32_200, married_separate: 16_100, head_of_household: 24_150 },
     additionalStandardDeduction: { married: 1_650, unmarried: 2_050 },
     seniorDeduction: { perPerson: 6_000, phaseOutStart: { joint: 150_000, other: 75_000 }, phaseOutRate: 0.06 },
+    tipsDeduction: { maximum: { joint: 25_000, other: 25_000 }, phaseOutStart: { joint: 300_000, other: 150_000 }, perThousand: 100 },
+    overtimeDeduction: { maximum: { joint: 25_000, other: 12_500 }, phaseOutStart: { joint: 300_000, other: 150_000 }, perThousand: 100 },
     childTaxCredit: { perChild: 2_200, refundablePerChild: 1_700, otherDependent: 500, phaseOutStart: { joint: 400_000, other: 200_000 } },
     socialSecurityWageBase: 184_500,
     earnedIncomeCredit: {
@@ -132,6 +141,7 @@ export const FEDERAL_YEARS: Record<number, FederalYear> = {
       'Social Security wage base: SSA Contribution and Benefit Base ($184,500)',
       'Tax Table and Earned Income Credit Table: Publication 1040 (2026); who may claim: Publication 596 (2026)',
       'Interest and dividends: Pub. 505 (2026) Worksheet 2-7; Form 8960 and Form 6251 (2026); investment income limit: Publication 596 (2026)',
+      'Tips and overtime: Schedule 1-A (2026) Parts II and III; Instructions for Forms W-2 (2026), box 12 codes TP and TT; IRS fact sheet FS-2026-13',
     ],
   },
 };

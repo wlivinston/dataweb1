@@ -76,12 +76,13 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
     ]
   }, [entered, input.qualifyingChildren, input.otherDependents])
 
-  const { claimsEic, qualified, investment } = useMemo(() => {
+  const { claimsEic, qualified, investment, claimsPay } = useMemo(() => {
     const estimate = estimateFederalTax({ ...input, wholeDollars: true })
     const detail = estimate.ok ? estimate.detail : null
     return {
       claimsEic: { any: (detail?.eic ?? 0) > 0, withChildren: (detail?.eic ?? 0) > 0 && (detail?.eicChildren ?? 0) > 0 },
       qualified: (detail?.qualifiedDividends ?? 0) > 0,
+      claimsPay: Boolean(detail?.tips || detail?.overtime),
       investment: detail ? detail.interest + detail.dividends + detail.capitalGains : 0,
     }
   }, [input])
@@ -288,6 +289,7 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
                   <li>Check every line against your W-2s{has1099s ? ' and 1099s' : ''}. You are responsible for what you sign.</li>
                   <li>Print it, and sign and date page 2{joint ? ' (both of you)' : ''}. Unsigned returns are sent back.</li>
                   {claimsEic.any && <li>Refunds with the earned income credit are not sent before mid-February.</li>}
+                  {claimsPay && <li>Keep the records behind your tips and overtime amounts, such as pay stubs and tip reports. You do not mail them.</li>}
                   <li>Attach a copy of each W-2 to the front.</li>
                   <li>Mail it to the address for your state at <a className="underline" href="https://www.irs.gov/filing/where-to-file-paper-tax-returns-with-or-without-a-payment" target="_blank" rel="noreferrer">irs.gov (where to file)</a>. If you owe, you can pay at <a className="underline" href="https://www.irs.gov/payments" target="_blank" rel="noreferrer">irs.gov/payments</a>.</li>
                 </ol>

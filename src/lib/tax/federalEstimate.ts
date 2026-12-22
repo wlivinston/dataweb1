@@ -3,7 +3,8 @@
 //
 // Scope, deliberately narrow: wages from W-2s, interest and dividends from
 // 1099-INT and 1099-DIV (investmentIncome.ts), the standard deduction (with
-// the 65+/blind additions and the 2025-2028 senior deduction), the ordinary
+// the 65+/blind additions), the 2025-2028 senior, tips and overtime deductions
+// (tipsOvertime.ts), the ordinary
 // brackets, the child tax credit and credit for other dependents (Schedule
 // 8812), Additional Medicare Tax (Form 8959) and excess Social Security
 // withholding. Everything else is listed as not included, and a situation the
@@ -28,6 +29,7 @@ import {
   minimumTaxCents, preferredTaxCents, KIDDIE_TAX_LIMIT, NET_INVESTMENT_RATE, NET_INVESTMENT_THRESHOLD,
   type DividendStatement, type InterestStatement,
 } from './investmentIncome';
+import { claimLines, decideOvertime, decideTips, shownOnW2, type ClaimDecision, type ClaimLines, type TipsOvertimeAnswers } from './tipsOvertime';
 import { decideEic, eicForIncome, type EicAnswers, type EicDecision } from './earnedIncomeCredit';
 
 export interface W2 {
@@ -40,6 +42,12 @@ export interface W2 {
   /** Box 4 */ socialSecurityWithheld: number;
   /** Box 5 */ medicareWages: number;
   /** Box 6 */ medicareWithheld: number;
+  /** Box 7 */ socialSecurityTips?: number;
+  /** Tips and overtime that qualify for Schedule 1-A (tipsOvertime.ts). */
+  qualifiedTips?: number;
+  qualifiedOvertime?: number;
+  /** Box b, asked only for the 2026 Schedule 1-A. */
+  ein?: string;
 }
 
 export interface Person {
@@ -64,6 +72,8 @@ export interface TaxInput {
   dividends?: DividendStatement[];
   /** Answers for the earned income credit; left out until they settle it. */
   eic?: EicAnswers;
+  /** Answers for the tips and overtime deductions; left out until they settle them. */
+  tipsOvertime?: TipsOvertimeAnswers;
   /**
    * Round each line to whole dollars as it is worked out, the way a filed
    * Form 1040 is. The download uses this; the on-screen estimate keeps cents.
@@ -97,6 +107,13 @@ export interface EstimateDetail {
   seniorReduction: number;
   seniorEach: number;
   seniorTotal: number;
+  /** Schedule 1-A Parts II and III; null when not claimed or nothing is left. */
+  tips: ClaimLines | null;
+  overtime: ClaimLines | null;
+  tipsStatus: ClaimDecision['status'] | 'none';
+  overtimeStatus: ClaimDecision['status'] | 'none';
+  /** Schedule 1-A's total. */
+  additionalDeductions: number;
   taxable: number;
   tax: number;
   childCreditThreshold: number;
@@ -220,7 +237,7 @@ const NOT_INCLUDED = [
   'Income other than W-2 wages, interest and dividends: sales of stock or property, self-employment or other 1099 income, unemployment, retirement distributions, Social Security benefits',
   'Savings from other 1099 boxes: the foreign tax credit, the deduction for section 199A dividends, early withdrawal penalties and bond premium',
   'Adjustments and itemized deductions: IRA, HSA, student loan interest; mortgage interest, state and local taxes, charity',
-  'The 2025-2028 deductions for tips, overtime and car loan interest',
+  'The 2025-2028 deduction for car loan interest, and tips or overtime paid on a 1099',
   'Education credits, child and dependent care credit, saver\'s credit',
   'State and local income tax',
 ];
@@ -239,9 +256,23 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   if (!joint && input.w2s.some(w => w.owner === 'spouse')) {
     return { ok: false, refusal: 'A spouse\'s W-2 belongs on a joint return. Choose "Married filing jointly", or leave the spouse\'s W-2 out.' };
   }
-  const numbers = input.w2s.flatMap(w => [w.wages, w.federalWithheld, w.socialSecurityWages, w.socialSecurityWithheld, w.medicareWages, w.medicareWithheld]);
+  const numbers = input.w2s.flatMap(w => [w.socialSecurityTips ?? 0, w.qualifiedTips ?? 0, w.qualifiedOvertime ?? 0, w.wages, w.federalWithheld, w.socialSecurityWages, w.socialSecurityWithheld, w.medicareWages, w.medicareWithheld]);
   if (numbers.some(n => !Number.isFinite(n) || n < 0)) {
     return { ok: false, refusal: 'Every W-2 box must be a number of zero or more.' };
+  }
+  if (input.tipsOvertime?.allReported === 'no') {
+    return { ok: false, refusal: 'Tips you did not report to your employer, and allocated tips in box 8, are income that is not in box 1, and they need Form 4137. That is not worked out here.' };
+  }
+  for (const [index, w] of input.w2s.entries()) {
+    const name = w.employer || `W-2 #${index + 1}`;
+    const pay = Math.max(w.wages, w.medicareWages);
+    if ((w.qualifiedTips ?? 0) > pay || (w.socialSecurityTips ?? 0) > pay) {
+      return { ok: false, refusal: `${name}: the tips are more than all the pay on this W-2. Check them.` };
+    }
+    // The half is at most a third of overtime pay, which is itself only part of the pay.
+    if ((w.qualifiedOvertime ?? 0) * 3 > pay) {
+      return { ok: false, refusal: `${name}: only the extra half of time-and-a-half pay counts, so it cannot be more than a third of the pay on this W-2. Check the overtime amount.` };
+    }
   }
   const interestForms = input.interest ?? [];
   const dividendForms = input.dividends ?? [];
@@ -339,7 +370,41 @@ export function estimateFederalTax(input: TaxInput): Estimate {
     }
   }
 
-  const taxableCents = Math.max(0, agiCents - standardCents - seniorCents);
+  // Schedule 1-A Parts II and III. The 2026 form lists each employer's amount in
+  // whole dollars; the 2025 form has only the total, so its cents are added first.
+  const claim = (label: string, part: string, pick: (w: W2) => number, decision: ClaimDecision, rule: FederalYear['tipsDeduction']): { status: ClaimDecision['status'] | 'none'; lines: ClaimLines | null } => {
+    const each = input.w2s.map(w => cents(pick(w)));
+    const received = round(each.reduce((all, c) => all + (shownOnW2(input.year) ? round(c) : c), 0));
+    if (received === 0) return { status: 'none', lines: null };
+    if (decision.status === 'unanswered') {
+      notes.push(`Answer the questions about your ${label.toLowerCase()} to include the deduction; until then it is left out.`);
+      return { status: decision.status, lines: null };
+    }
+    if (decision.status === 'ineligible') {
+      notes.push(`${label} deduction: not included. ${decision.reason}`);
+      return { status: decision.status, lines: null };
+    }
+    const worked = claimLines(received, agiCents, joint, rule);
+    if (worked.deduction === 0) {
+      notes.push(`${label} deduction: nothing is left at your income.`);
+      return { status: decision.status, lines: null };
+    }
+    const usd = (c: number) => `$${dollars(c).toLocaleString()}`;
+    lines.push({
+      form: `Schedule 1-A ${part}`, label: `${label} deduction`, amount: dollars(worked.deduction), kind: 'deduction',
+      how: `${worked.capped < received ? `${usd(received)}, limited to ${usd(worked.capped)}` : usd(received)}${worked.reduction > 0 ? `, less $100 for each full $1,000 of income above ${usd(worked.threshold)}` : ''}. Social Security and Medicare tax still apply to it.`,
+    });
+    return { status: decision.status, lines: worked };
+  };
+  const tips = claim('Tips', 'Part II', w => w.qualifiedTips ?? 0, decideTips(input.filingStatus, input.tipsOvertime), table.tipsDeduction);
+  const overtime = claim('Overtime', 'Part III', w => w.qualifiedOvertime ?? 0, decideOvertime(input.filingStatus, input.tipsOvertime), table.overtimeDeduction);
+  const tipsAndOvertimeCents = (tips.lines?.deduction ?? 0) + (overtime.lines?.deduction ?? 0);
+  const inDollars = (worked: ClaimLines | null): ClaimLines | null => worked && {
+    received: dollars(worked.received), capped: dollars(worked.capped), threshold: dollars(worked.threshold), over: dollars(worked.over),
+    thousands: worked.thousands, reduction: dollars(worked.reduction), deduction: dollars(worked.deduction),
+  };
+
+  const taxableCents = Math.max(0, agiCents - standardCents - seniorCents - tipsAndOvertimeCents);
   lines.push({ form: '1040 line 15', label: 'Taxable income', amount: dollars(taxableCents), kind: 'subtotal' });
 
   // --- Tax ----------------------------------------------------------------
@@ -354,7 +419,7 @@ export function estimateFederalTax(input: TaxInput): Estimate {
     const at = [['0%', split.zeroRate], ['15%', split.fifteenRate], ['20%', split.twentyRate]] as const;
     taxHow = `Qualified dividends and capital gain are taxed separately: ${at.filter(([, c]) => c > 0).map(([rate, c]) => `$${dollars(c).toLocaleString()} at ${rate}`).join(', ')}; the rest at the ordinary rates (Qualified Dividends and Capital Gain Tax Worksheet).`;
   }
-  const minimumTax = minimumTaxCents({ agi: agiCents, taxable: taxableCents, preferred: preferredCents, regularTax: taxCents, table, status: input.filingStatus });
+  const minimumTax = minimumTaxCents({ agi: agiCents, tipsAndOvertime: tipsAndOvertimeCents, taxable: taxableCents, preferred: preferredCents, regularTax: taxCents, table, status: input.filingStatus });
   if (roundToDollarCents(minimumTax) > 0) {
     return { ok: false, refusal: 'With this much dividend income you would owe the alternative minimum tax (Form 6251), which is not worked out here. Use a tax professional or full tax software for this return.' };
   }
@@ -530,12 +595,15 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   // --- Checks on the W-2s --------------------------------------------------
   input.w2s.forEach((w, index) => {
     const name = w.employer || `W-2 #${index + 1}`;
-    const expectedSs = Math.round(Math.min(cents(w.socialSecurityWages), cents(table.socialSecurityWageBase)) * SOCIAL_SECURITY_RATE);
+    const box7 = w.socialSecurityTips ?? 0;
+    const subject = w.socialSecurityWages + box7;
+    const boxes = box7 > 0 ? 'boxes 3 and 7' : 'box 3';
+    const expectedSs = Math.round(Math.min(cents(subject), cents(table.socialSecurityWageBase)) * SOCIAL_SECURITY_RATE);
     if (Math.abs(cents(w.socialSecurityWithheld) - expectedSs) > 100) {
-      notes.push(`${name}: box 4 ($${w.socialSecurityWithheld.toLocaleString()}) is not 6.2% of box 3 ($${dollars(expectedSs).toLocaleString()} expected). Check the numbers were copied correctly.`);
+      notes.push(`${name}: box 4 ($${w.socialSecurityWithheld.toLocaleString()}) is not 6.2% of ${boxes} ($${dollars(expectedSs).toLocaleString()} expected). Check the numbers were copied correctly.${box7 > 0 ? '' : ' If box 7 shows tips, enter them under "Tips and overtime".'}`);
     }
-    if (w.socialSecurityWages > table.socialSecurityWageBase) {
-      notes.push(`${name}: box 3 is above the ${input.year} Social Security wage base ($${table.socialSecurityWageBase.toLocaleString()}). Check box 3.`);
+    if (subject > table.socialSecurityWageBase) {
+      notes.push(`${name}: ${boxes === 'box 3' ? 'box 3 is' : 'boxes 3 and 7 together are'} above the ${input.year} Social Security wage base ($${table.socialSecurityWageBase.toLocaleString()}). Check ${boxes}.`);
     }
     const medicare = cents(w.medicareWages);
     const expectedMedicare = Math.round(medicare * MEDICARE_RATE) + Math.round(Math.max(0, medicare - cents(200_000)) * ADDITIONAL_MEDICARE_RATE);
@@ -577,6 +645,11 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       seniorReduction: dollars(seniorReductionCents),
       seniorEach: dollars(seniorEachCents),
       seniorTotal: dollars(seniorCents),
+      tips: inDollars(tips.lines),
+      overtime: inDollars(overtime.lines),
+      tipsStatus: tips.status,
+      overtimeStatus: overtime.status,
+      additionalDeductions: dollars(seniorCents + tipsAndOvertimeCents),
       taxable: dollars(taxableCents),
       tax: dollars(taxCents),
       childCreditThreshold: childThreshold,
