@@ -7,6 +7,7 @@ import { FEDERAL_YEARS } from '../tax/federalTables'
 import { type EicAnswers } from '../tax/earnedIncomeCredit'
 import { buildReturn, emptyFilingDetails, routingValid, ssnProblem, type DependentDetails, type FilingDetails, type FormId } from '../tax/form1040'
 import { type DividendStatement, type InterestStatement } from '../tax/investmentIncome'
+import { type TipsOvertimeAnswers } from '../tax/tipsOvertime'
 import { fillReturn } from '../tax/formPdf'
 import formFields from '../tax/formFields.json'
 import irsTable from './fixtures/irsTaxTable.json'
@@ -58,6 +59,16 @@ describe('the field map matches the official forms', () => {
     for (const key of Object.keys(text).filter(k => /^(int|div)\d+$/.test(k))) {
       const amount = boxes.get(text[key.replace(/(\d+)$/, 'Amount$1')])!
       expect([key, amount.rect[1]]).toEqual([key, boxes.get(text[key])!.rect[1]])
+    }
+    // Schedule 1-A 2026: each employer's boxes are on one row, in the row and column order printed.
+    for (const [group, line] of [[['tipName', 'tipEin', 'tipW2', 'tipForm4137', 'tipAmount'], '4'], [['otName', 'otEin', 'otAmount'], '16']] as const) {
+      for (let n = 1; n <= 5 && text[`${group[0]}1`]; n++) {
+        const row = group.map(key => boxes.get(text[`${key}${n}`])!)
+        expect(new Set(row.map(b => b.rect[1])).size).toBe(1)
+        expect(row.map(b => b.rect[0])).toEqual(row.map(b => b.rect[0]).sort((a, b) => a - b))
+        const label = words.find(w => w.page === row[0].page && w.right <= row[0].rect[0] + 3 && Math.abs(w.y - row[0].rect[1]) < 7)
+        expect(label?.str).toBe(`${line}${'abcde'[n - 1]}`)
+      }
     }
     for (const [line, name] of Object.entries(map.lines as Record<string, string>)) {
       const box = boxes.get(name)!
@@ -111,6 +122,11 @@ const formOf = (r: ReturnType<typeof built>, id: FormId) => r.forms.find(f => f.
 
 const int = (payer: string, interest: number, over: Partial<InterestStatement> = {}): InterestStatement => ({ payer, interest, treasury: 0, federalWithheld: 0, taxExempt: 0, ...over })
 const div = (payer: string, ordinary: number, qualified: number, over: Partial<DividendStatement> = {}): DividendStatement => ({ payer, ordinary, qualified, capitalGain: 0, federalWithheld: 0, exemptInterest: 0, ...over })
+
+const CLAIM: TipsOvertimeAnswers = { validSsn: 'yes', listedOccupation: 'yes', voluntary: 'yes', allReported: 'yes', flsa: 'yes' }
+/** A W-2 with tips and overtime, as the 2026 form needs it. */
+const job = (n: number, wages: number, tips: number, overtime: number, owner: 'taxpayer' | 'spouse' = 'taxpayer'): W2 =>
+  ({ ...w2(wages, 0, owner), employer: `Diner ${n}`, ein: `12-345678${n}`, qualifiedTips: tips, qualifiedOvertime: overtime })
 
 const JOINT = input({ filingStatus: 'married_joint', spouse: { age65OrOlder: false, blind: false }, qualifyingChildren: 2, w2s: [w2(70_000.4, 4_000.5), w2(30_000.3, 1_500.2, 'spouse')] })
 const JOINT_DETAILS = details({ dependents: [child(1), child(2, { relationship: 'Daughter' })], directDeposit: { routing: '021000021', account: '12345678', type: 'checking' } })
@@ -269,6 +285,42 @@ describe('whole returns, worked by hand', () => {
     expect(formOf(r, 'f1040s1a')!.lines).toMatchObject({ '1': 80_000, '3': 80_000, '31': 80_000, '33': 5_000, '34': 300, '38': 5_700 })
   })
 
+  // 2025 single, wages 50,000, withheld 0, tips 18,000, overtime 5,000: tax 1,128 (taxTipsOvertime.test.ts).
+  it('2025 tips and overtime from one employer: Schedule 1-A Parts II and III', () => {
+    const r = built(input({ w2s: [job(1, 50_000, 18_000, 5_000)], tipsOvertime: CLAIM }), details())
+    expect(r.forms.map(f => f.id)).toEqual(['f1040', 'f1040s1a'])
+    expect(formOf(r, 'f1040')!.lines).toMatchObject({ '11b': 50_000, '12e': 15_750, '13b': 23_000, '14': 38_750, '15': 11_250, '16': 1_128 })
+    expect(formOf(r, 'f1040s1a')!.lines).toEqual({
+      '1': 50_000, '3': 50_000, '4a': 18_000, '4b': 0, '4c': 18_000, '6': 18_000, '7': 18_000, '8': 50_000, '9': 150_000, '13': 18_000,
+      '14a': 5_000, '14c': 5_000, '15': 5_000, '16': 50_000, '17': 150_000, '21': 5_000, '38': 23_000,
+    })
+  })
+
+  // 2025 single, 65, two jobs of 80,500 (income 161,000): 11 full thousands over 150,000 -> 1,100 off each.
+  //   tips 14,000 + 14,000 = 28,000, capped 25,000 -> 23,900; overtime 6,000 -> 4,900
+  //   senior 6,000 - 6% x 86,000 = 840; total 29,640. More than one employer: 4a and 4b are -0-.
+  it('2025 two employers, over the income limit, with the senior deduction', () => {
+    const r = built(input({ taxpayer: { age65OrOlder: true, blind: false }, w2s: [job(1, 80_500, 14_000, 6_000), job(2, 80_500, 14_000, 0)], tipsOvertime: CLAIM }), details())
+    expect(formOf(r, 'f1040s1a')!.lines).toMatchObject({
+      '4a': 0, '4b': 0, '4c': 28_000, '6': 28_000, '7': 25_000, '10': 11_000, '11': 11, '12': 1_100, '13': 23_900,
+      '14c': 6_000, '15': 6_000, '18': 11_000, '19': 11, '20': 1_100, '21': 4_900, '36a': 840, '37': 840, '38': 29_640,
+    })
+    expect(formOf(r, 'f1040')!.lines).toMatchObject({ '13b': 29_640, '14': 17_750 + 29_640 })
+  })
+
+  // 2026 joint: rows are whole dollars and line 5 adds the rows: 1,001 + 2,001 = 3,002 (the cents add to 3,001).
+  it('2026 lists each employer, from the W-2 codes', () => {
+    const r = built(input({ year: 2026, filingStatus: 'married_joint', spouse: { age65OrOlder: false, blind: false }, w2s: [job(1, 60_000, 1_000.5, 0), { ...job(2, 60_000, 2_000.5, 900, 'spouse'), ein: '987654321' }], tipsOvertime: CLAIM }), details())
+    const form = formOf(r, 'f1040s1a')!
+    expect(form.lines).toEqual({
+      '1': 120_000, '3': 120_000, '5': 3_002, '8': 3_002, '9': 3_002, '10': 120_000, '11': 300_000, '15': 3_002,
+      '17': 900, '20': 900, '21': 900, '22': 120_000, '23': 300_000, '27': 900, '44': 3_902,
+    })
+    expect(form.text).toMatchObject({ tipName1: 'Diner 1', tipEin1: '12-3456781', tipW21: '1,001', tipForm41371: '0', tipAmount1: '1,001', tipName2: 'Diner 2', tipEin2: '98-7654321', otName1: 'Diner 2', otEin1: '98-7654321', otAmount1: '900' })
+    expect(form.text.otName2).toBeUndefined()
+    expect(formOf(r, 'f1040')!.lines).toMatchObject({ '13a': 3_902, '14': 36_102, '15': 83_898 })
+  })
+
   // The amount carried to another form, read from the forms' own words.
   it.each([
     [2025, 'f8959', 'Schedule 2 (Form 1040), line 11', '18'],
@@ -342,6 +394,8 @@ describe('the filled PDF', () => {
     ['2026 not claiming the credit', input({ year: 2026, eic: eic(0, { mainHomeInUs: 'no' }), w2s: [w2(15_000, 100)] }), details(), ['f1040']],
     ['2025 investment income, every row of Schedule B', FULL(2025), details({ foreignAccount: 'yes', fbarRequired: 'yes', foreignCountries: 'Ghana, Nigeria' }), ['f1040', 'f1040s2', 'f1040sb', 'f8959', 'f8960']],
     ['2026 investment income, every row of Schedule B', FULL(2026), details({ foreignAccount: 'yes', fbarRequired: 'no' }), ['f1040', 'f1040s2', 'f1040sb', 'f8959', 'f8960']],
+    ['2025 tips, overtime and age, over the income limit', input({ taxpayer: { age65OrOlder: true, blind: false }, w2s: [job(1, 80_500, 14_000, 6_000), job(2, 80_500, 14_000, 0)], tipsOvertime: CLAIM }), details(), ['f1040', 'f1040s1a']],
+    ['2026 tips and overtime, every employer row', input({ year: 2026, w2s: [1, 2, 3, 4, 5].map(n => job(n, 31_500, 1_111 * n, 222 * n)), tipsOvertime: CLAIM }), details(), ['f1040', 'f1040s1a']],
     ['2025 no foreign account', input({ w2s: [w2(60_000, 6_000)], interest: [int('Bank', 2_000)] }), details(), ['f1040', 'f1040sb']],
   ])('%s: on every form, each value is inside its own box and unused boxes are empty', async (_, i, d, ids) => {
     const r = built(i, d)
@@ -398,6 +452,11 @@ describe('what it refuses, with the reason', () => {
     ['shares not held long enough', input({ w2s: [w2(60_000, 6_000)], dividends: [div('Fund', 100, 100)] }), details({ confirmations: { onlyW2Income: true, spouseNotItemizing: true, heldShares: false } }), 'long enough'],
     ['the parents\' rate not answered', EARNER, details({ underParentsRate: '' }), 'age and support'],
     ['the parents\' rate applying', EARNER, details({ underParentsRate: 'yes' }), 'Form 8615'],
+    ['tips with the questions unanswered', input({ w2s: [job(1, 60_000, 5_000, 0)] }), details(), 'questions about your tips'],
+    ['overtime with the questions unanswered', input({ w2s: [job(1, 60_000, 0, 5_000)] }), details(), 'questions about your overtime'],
+    ['2026 tips with no employer name', input({ year: 2026, w2s: [{ ...job(1, 60_000, 5_000, 0), employer: '' }], tipsOvertime: CLAIM }), details(), 'employer\'s name'],
+    ['2026 overtime with a short EIN', input({ year: 2026, w2s: [{ ...job(1, 60_000, 0, 5_000), ein: '12-345678' }], tipsOvertime: CLAIM }), details(), 'box b'],
+    ['2026 tips from six employers', input({ year: 2026, w2s: [1, 2, 3, 4, 5, 6].map(n => job(n, 10_000, 100, 0)), tipsOvertime: CLAIM }), details(), 'room for five'],
     ['a separate return whose spouse may itemize', input({ filingStatus: 'married_separate', w2s: [w2(60_000, 6_000)] }), details({ confirmations: { onlyW2Income: true, spouseNotItemizing: false, heldShares: true } }), 'itemizing'],
     ['head of household with nobody named', input({ filingStatus: 'head_of_household', w2s: [w2(80_000, 6_000)] }), details(), 'qualifying child'],
     ['the 2026 refundable credits (Schedule 3-A not final)', input({ year: 2026, filingStatus: 'head_of_household', qualifyingChildren: 1, eic: eic(1), w2s: [w2(20_000, 300)] }), details({ dependents: [child(1)] }), 'Schedule 3-A'],

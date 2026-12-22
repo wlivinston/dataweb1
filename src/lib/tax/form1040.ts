@@ -13,6 +13,7 @@
 import { estimateFederalTax, type EstimateDetail, type TaxInput } from './federalEstimate';
 import { FEDERAL_YEARS } from './federalTables';
 import { KIDDIE_TAX_LIMIT, SCHEDULE_B_LIMIT } from './investmentIncome';
+import { shownOnW2, type ClaimLines } from './tipsOvertime';
 import formFields from './formFields.json';
 
 export type FormId = 'f1040' | 'f1040s1a' | 'f1040s2' | 'f1040s3' | 'f1040sb' | 'f1040sei' | 'f1040s8' | 'f8959' | 'f8960';
@@ -139,6 +140,15 @@ const MAX_DEPENDENTS = 4;
 const INTEREST_ROWS = 14;
 const DIVIDEND_ROWS = 15;
 
+/** Rows printed on the 2026 Schedule 1-A, lines 4 and 16. */
+const EMPLOYER_ROWS = 5;
+
+/** An employer identification number as the form prints it, or null. */
+export const einOf = (value: string | undefined): string | null => {
+  const match = /^\s*(\d{2})[-\s]?(\d{7})\s*$/.exec(value ?? '');
+  return match ? `${match[1]}-${match[2]}` : null;
+};
+
 const payersOf = (input: TaxInput) => ({
   interest: (input.interest ?? []).map(f => ({ payer: f.payer.trim(), amount: f.interest + f.treasury })).filter(f => f.amount > 0),
   dividends: (input.dividends ?? []).map(f => ({ payer: f.payer.trim(), amount: f.ordinary })).filter(f => f.amount > 0),
@@ -235,6 +245,19 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
     }
   }
 
+  // --- Tips and overtime ------------------------------------------------------
+  if (d.tipsStatus === 'unanswered') problems.push('Answer the questions about your tips above, or remove the tips.');
+  if (d.overtimeStatus === 'unanswered') problems.push('Answer the questions about your overtime above, or remove the overtime.');
+  const tipJobs = d.tips ? input.w2s.filter(w => (w.qualifiedTips ?? 0) > 0) : [];
+  const overtimeJobs = d.overtime ? input.w2s.filter(w => (w.qualifiedOvertime ?? 0) > 0) : [];
+  if (shownOnW2(year)) {
+    const jobs = [...new Set([...tipJobs, ...overtimeJobs])];
+    if (jobs.some(w => !w.employer?.trim())) problems.push('Enter the employer\'s name on each W-2 with tips or overtime. Schedule 1-A lists them.');
+    if (jobs.some(w => (w.employer ?? '').trim().length > 45)) problems.push('An employer\'s name is too long for Schedule 1-A. Shorten it.');
+    if (jobs.some(w => einOf(w.ein) === null)) problems.push('Enter the employer identification number (W-2 box b, 9 digits) for each W-2 with tips or overtime.');
+    if (tipJobs.length > EMPLOYER_ROWS || overtimeJobs.length > EMPLOYER_ROWS) problems.push('Schedule 1-A has room for five employers. An extra schedule is not produced yet.');
+  }
+
   // --- Situations the forms need more for ------------------------------------
   if (d.mayQualifyForEic && !separate && d.eicStatus === 'unanswered') {
     problems.push('At this income you may be owed the earned income credit. Answer its questions above first.');
@@ -293,7 +316,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   const everything = [
     details.you, ...(joint || separate ? [details.spouse] : []), ...details.dependents,
   ].flatMap(p => [p.firstName, p.lastName, 'occupation' in p ? p.occupation : p.relationship]);
-  everything.push(details.foreignCountries, ...payers.interest.map(f => f.payer), ...payers.dividends.map(f => f.payer));
+  everything.push(details.foreignCountries, ...payers.interest.map(f => f.payer), ...payers.dividends.map(f => f.payer), ...[...tipJobs, ...overtimeJobs].map(w => w.employer ?? ''));
   if (![...everything, details.street, details.apt, details.city, details.qualifyingPersonName].every(printable)) {
     problems.push('Some text uses letters the IRS form cannot print. For names, use the spelling on the Social Security card.');
   }
@@ -309,7 +332,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   const withheldTotal = d.withheld + d.withheldOn1099s + d.additionalMedicareWithheld;
   const otherTaxes = d.additionalMedicare + d.netInvestmentTax;
   const otherPayments = d.eic + d.refundable + d.excessSocialSecurity;
-  const deductions = d.standardDeduction + d.seniorTotal;
+  const deductions = d.standardDeduction + d.additionalDeductions;
   const balance = d.totalPayments - d.totalTax;
 
   const lines: Record<string, number> = {
@@ -318,7 +341,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
     '25a': d.withheld, '25d': withheldTotal, '33': d.totalPayments,
     ...(year >= 2026 ? { '24a': d.totalTax, '24c': d.totalTax } : { '24': d.totalTax }),
   };
-  if (d.seniorTotal > 0) lines[year >= 2026 ? '13a' : '13b'] = d.seniorTotal;
+  if (d.additionalDeductions > 0) lines[year >= 2026 ? '13a' : '13b'] = d.additionalDeductions;
   if (d.nonrefundable > 0) { lines['19'] = d.nonrefundable; lines['21'] = d.nonrefundable; }
   if (otherTaxes > 0) lines['23'] = otherTaxes;
   if (d.taxExemptInterest > 0) lines['2a'] = d.taxExemptInterest;
@@ -383,17 +406,53 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   forms.push({ id: 'f1040', title: `Form 1040 (${year})`, lines, text, checks });
 
   // --- Schedules, in the IRS attachment order -------------------------------
-  if (d.seniorTotal > 0) {
-    const over = Math.max(0, d.agi - d.seniorStart);
-    const you = input.taxpayer.age65OrOlder ? d.seniorEach : 0;
-    const spouse = joint && input.spouse?.age65OrOlder ? d.seniorEach : 0;
-    const part = [d.agi, d.seniorStart, over, d.seniorReduction, d.seniorEach, you, spouse, d.seniorTotal, d.seniorTotal];
-    const numbers = year >= 2026
-      ? ['37', '38', '39', '40', '41', '42a', '42b', '43', '44']
-      : ['31', '32', '33', '34', '35', '36a', '36b', '37', '38'];
-    const s1a: Record<string, number> = { '1': d.agi, '3': d.agi };
-    numbers.forEach((line, i) => { if (part[i] > 0) s1a[line] = part[i]; });
-    forms.push({ id: 'f1040s1a', title: 'Schedule 1-A', lines: s1a, text: header, checks: [] });
+  if (d.additionalDeductions > 0) {
+    const listed = shownOnW2(year);
+    const s1a: Record<string, number> = { '1': d.agi, '3': d.agi, [year >= 2026 ? '44' : '38']: d.additionalDeductions };
+    const s1aText: Record<string, string> = { ...header };
+    /** The seven lines from the yearly maximum to the deduction, in form order. */
+    const limits = (worked: ClaimLines, first: number) => {
+      const values = [worked.capped, d.agi, worked.threshold, worked.over, worked.thousands, worked.reduction, worked.deduction];
+      values.forEach((value, i) => { if (worked.over > 0 || i < 3 || i === 6) s1a[String(first + i)] = value; });
+    };
+    const whole = (amount: number) => (Math.floor((Math.round(amount * 100) + 50) / 100)).toLocaleString('en-US');
+    if (d.tips) {
+      if (listed) {
+        tipJobs.forEach((w, i) => {
+          const amount = whole(w.qualifiedTips ?? 0);
+          Object.assign(s1aText, { [`tipName${i + 1}`]: w.employer!.trim(), [`tipEin${i + 1}`]: einOf(w.ein)!, [`tipW2${i + 1}`]: amount, [`tipForm4137${i + 1}`]: '0', [`tipAmount${i + 1}`]: amount });
+        });
+        Object.assign(s1a, { '5': d.tips.received, '8': d.tips.received });
+        limits(d.tips, 9);
+      } else {
+        // With more than one employer lines 4a and 4b are -0- and 4c is the worksheet's total.
+        Object.assign(s1a, { '4a': tipJobs.length > 1 ? 0 : d.tips.received, '4b': 0, '4c': d.tips.received, '6': d.tips.received });
+        limits(d.tips, 7);
+      }
+    }
+    if (d.overtime) {
+      if (listed) {
+        overtimeJobs.forEach((w, i) => {
+          Object.assign(s1aText, { [`otName${i + 1}`]: w.employer!.trim(), [`otEin${i + 1}`]: einOf(w.ein)!, [`otAmount${i + 1}`]: whole(w.qualifiedOvertime ?? 0) });
+        });
+        Object.assign(s1a, { '17': d.overtime.received, '20': d.overtime.received });
+        limits(d.overtime, 21);
+      } else {
+        Object.assign(s1a, { '14a': d.overtime.received, '14c': d.overtime.received });
+        limits(d.overtime, 15);
+      }
+    }
+    if (d.seniorTotal > 0) {
+      const over = Math.max(0, d.agi - d.seniorStart);
+      const you = input.taxpayer.age65OrOlder ? d.seniorEach : 0;
+      const spouse = joint && input.spouse?.age65OrOlder ? d.seniorEach : 0;
+      const part = [d.agi, d.seniorStart, over, d.seniorReduction, d.seniorEach, you, spouse, d.seniorTotal];
+      const numbers = year >= 2026
+        ? ['37', '38', '39', '40', '41', '42a', '42b', '43']
+        : ['31', '32', '33', '34', '35', '36a', '36b', '37'];
+      numbers.forEach((line, i) => { if (part[i] > 0) s1a[line] = part[i]; });
+    }
+    forms.push({ id: 'f1040s1a', title: 'Schedule 1-A', lines: s1a, text: s1aText, checks: [] });
   }
   if (otherTaxes > 0) {
     const medicare = d.additionalMedicare;

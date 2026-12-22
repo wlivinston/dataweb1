@@ -12,6 +12,8 @@ import Form1040Panel from '@/components/Form1040Panel'
 import EarnedIncomeQuestions from '@/components/EarnedIncomeQuestions'
 import InvestmentIncome from '@/components/InvestmentIncome'
 import { statementsFrom, unreadable1099Boxes, type Form1099Draft } from '@/lib/tax/investmentDrafts'
+import TipsOvertime from '@/components/TipsOvertime'
+import { answersOf, emptyTipsOvertimeDraft, payOf, unusablePay } from '@/lib/tax/tipsOvertimeDrafts'
 import { emptyEicAnswers } from '@/lib/tax/earnedIncomeCredit'
 import { deleteSavedW2, listSavedW2s, needsTwoFactor, saveW2, type SavedW2, type SavedW2Values } from '@/lib/taxDocuments'
 
@@ -77,6 +79,7 @@ const TaxEstimator: React.FC = () => {
   const [drafts, setDrafts] = useState<W2Draft[]>([emptyW2(1)])
   const [nextId, setNextId] = useState(2)
   const [forms1099, setForms1099] = useState<Form1099Draft[]>([])
+  const [tipsOvertime, setTipsOvertime] = useState(emptyTipsOvertimeDraft)
   const [pdfFills, setPdfFills] = useState<Record<number, PdfFill>>({})
   const [uploadMessage, setUploadMessage] = useState<{ tone: 'error' | 'info'; text: string } | null>(null)
   const [reading, setReading] = useState(false)
@@ -116,8 +119,8 @@ const TaxEstimator: React.FC = () => {
         if (raw.trim() !== '' && parseMoney(raw) === null) bad.push(`W-2 #${index + 1} box ${box}`)
       }
     })
-    return [...bad, ...unreadable1099Boxes(forms1099)]
-  }, [drafts, forms1099])
+    return [...bad, ...unreadable1099Boxes(forms1099), ...unusablePay(tipsOvertime, drafts.map(d => d.id), year)]
+  }, [drafts, forms1099, tipsOvertime, year])
 
   const input = useMemo<TaxInput>(() => {
     const w2s: W2[] = drafts
@@ -133,6 +136,7 @@ const TaxEstimator: React.FC = () => {
           socialSecurityWithheld: read('socialSecurityWithheld'),
           medicareWages: read('medicareWages'),
           medicareWithheld: read('medicareWithheld'),
+          ...payOf(tipsOvertime, draft.id, year),
         }
       })
       .filter(w => w.wages > 0 || w.federalWithheld > 0)
@@ -147,8 +151,9 @@ const TaxEstimator: React.FC = () => {
       w2s,
       ...statementsFrom(forms1099),
       eic,
+      tipsOvertime: answersOf(tipsOvertime),
     }
-  }, [eic, drafts, forms1099, joint, year, status, you, spouse, children, others, dependent])
+  }, [eic, tipsOvertime, drafts, forms1099, joint, year, status, you, spouse, children, others, dependent])
 
   const estimate = useMemo(() => estimateFederalTax(input), [input])
 
@@ -512,6 +517,15 @@ const TaxEstimator: React.FC = () => {
           <Button type="button" variant="outline" onClick={() => { setDrafts(list => [...list, emptyW2(nextId)]); setNextId(id => id + 1) }}>
             <Plus className="h-4 w-4 mr-2" /> Add another W-2
           </Button>
+
+          <TipsOvertime
+            year={year}
+            status={status}
+            w2s={drafts.map((d, i) => ({ id: d.id, owner: d.owner, name: `W-2 #${i + 1}${d.employer.trim() ? ` (${d.employer.trim()})` : ''}` })).filter(d => joint || d.owner === 'taxpayer')}
+            draft={tipsOvertime}
+            onChange={setTipsOvertime}
+            amounts={{ tips: estimate.ok ? estimate.detail.tips?.deduction ?? 0 : 0, overtime: estimate.ok ? estimate.detail.overtime?.deduction ?? 0 : 0 }}
+          />
 
           <InvestmentIncome drafts={forms1099} onChange={setForms1099} />
 

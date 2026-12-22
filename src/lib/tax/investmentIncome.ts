@@ -72,15 +72,15 @@ export function preferredTaxCents(
 
 /** Form 6251 line 11. Only the standard deduction is added back; no other adjustment is possible here. */
 export function minimumTaxCents(input: {
-  agi: number; taxable: number; preferred: number; regularTax: number; table: FederalYear; status: FilingStatus;
+  agi: number; tipsAndOvertime: number; taxable: number; preferred: number; regularTax: number; table: FederalYear; status: FilingStatus;
 }): number {
   const { agi, taxable, preferred, regularTax, table, status } = input;
   const amt = table.minimumTax;
   const separate = status === 'married_separate';
   const exemptionFull = forStatus(amt.exemption, status) * CENTS;
   const start = forStatus(amt.phaseOutStart, status) * CENTS;
-  // The senior deduction is added back too (line 1a), so income is the whole AGI.
-  let income = agi; // line 4
+  // The senior deduction is added back too (line 1a); tips and overtime are not.
+  let income = Math.max(0, agi - input.tipsAndOvertime); // line 4
   const goneAt = start + exemptionFull / amt.phaseOutRate;
   if (separate && income > goneAt) income += Math.min(exemptionFull, (income - goneAt) * amt.phaseOutRate);
   const exemption = Math.max(0, exemptionFull - Math.max(0, income - start) * amt.phaseOutRate);
