@@ -203,6 +203,17 @@ clear. Only the six boxes, employer and owner are accepted; any other field - an
 is a 400. Every route needs **two-factor sign-in** (`req.user.aal === 'aal2'`, else 403
 `TWO_FACTOR_REQUIRED`, audited); audit records carry the year, never amounts or employer.
 
+**Form 1040 download** (`lib/tax/form1040.ts`, `formPdf.ts`, `components/Form1040Panel.tsx`): the
+IRS's own PDFs (`public/forms/<year>`, untouched) filled in the browser with pdf-lib, flattened,
+schedules in attachment order. Amounts come from `estimateFederalTax({ wholeDollars: true })`,
+never a second calculation. **Line numbers move between years** (Form 8959's total is line 18 in
+2025, line 12 in 2026), so each year has its own map in `formFields.json`; `form1040.test.ts` checks
+each PDF's hash, that every mapped box sits beside its printed line number, and what is printed
+inside every box. `buildReturn` refuses with reasons when a line would be wrong or missing. Names,
+SSNs and bank details stay in component state: never send or store them. The 2026 refundable child
+credit is refused until the IRS publishes Schedule 3-A in final form (only a draft on 2026-12-22).
+`fixtures/irsTaxTable.json` is Publication 1040's printed Tax Table; the engine matches every cell.
+
 ### Upload path
 
 `components/FunctionalDataUpload.tsx` is the hub: file → `lib/excelRows.ts` (shared by the

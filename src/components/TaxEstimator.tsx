@@ -9,6 +9,7 @@ import { FEDERAL_YEARS, type FilingStatus } from '@/lib/tax/federalTables'
 import { parseMoney } from '@/lib/money'
 import type { W2Read } from '@/lib/tax/w2Parse'
 import { useAuth } from '@/hooks/useAuth'
+import Form1040Panel from '@/components/Form1040Panel'
 import { deleteSavedW2, listSavedW2s, needsTwoFactor, saveW2, type SavedW2, type SavedW2Values } from '@/lib/taxDocuments'
 
 /** What was read from a PDF into one W-2 card, until the user confirms it. */
@@ -108,7 +109,7 @@ const TaxEstimator: React.FC = () => {
     return bad
   }, [drafts])
 
-  const estimate = useMemo(() => {
+  const input = useMemo<TaxInput>(() => {
     const w2s: W2[] = drafts
       .filter(draft => joint || draft.owner === 'taxpayer')
       .map(draft => {
@@ -125,7 +126,7 @@ const TaxEstimator: React.FC = () => {
         }
       })
       .filter(w => w.wages > 0 || w.federalWithheld > 0)
-    const input: TaxInput = {
+    return {
       year,
       filingStatus: status,
       taxpayer: you,
@@ -135,8 +136,9 @@ const TaxEstimator: React.FC = () => {
       canBeClaimedAsDependent: dependent,
       w2s,
     }
-    return estimateFederalTax(input)
   }, [drafts, joint, year, status, you, spouse, children, others, dependent])
+
+  const estimate = useMemo(() => estimateFederalTax(input), [input])
 
   const update = (id: number, key: BoxKey | 'employer' | 'owner', value: string) => {
     setDrafts(list => list.map(draft => (draft.id === id ? { ...draft, [key]: value } : draft)))
@@ -548,6 +550,8 @@ const TaxEstimator: React.FC = () => {
           )}
         </div>
       </div>
+
+      {!unconfirmed && unreadable.length === 0 && estimate.ok && <Form1040Panel input={input} />}
     </div>
   )
 }
