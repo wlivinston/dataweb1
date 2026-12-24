@@ -3,7 +3,8 @@ import { estimateFederalTax, type TaxInput, type W2 } from '../tax/federalEstima
 import { FEDERAL_YEARS } from '../tax/federalTables'
 import { minimumTaxCents } from '../tax/investmentIncome'
 import { OVERTIME_METHODS, qualifiedOvertime, type TipsOvertimeAnswers } from '../tax/tipsOvertime'
-import { answersOf, emptyPay, emptyTipsOvertimeDraft, payOf, unusablePay, type TipsOvertimeDraft } from '../tax/tipsOvertimeDrafts'
+import type { W2BoxRead, W2PayKey } from '../tax/w2Parse'
+import { answersOf, applySavedPay, emptyPay, emptyTipsOvertimeDraft, fillPay, payOf, payToSave, stillUnread, unusablePay, type TipsOvertimeDraft } from '../tax/tipsOvertimeDrafts'
 
 const w2 = (wages: number, over: Partial<W2> = {}): W2 => ({
   owner: 'taxpayer', wages, federalWithheld: 0, socialSecurityWages: wages, socialSecurityWithheld: Math.round(wages * 6.2) / 100,
@@ -160,5 +161,53 @@ describe('what is typed on the page', () => {
     expect(unusablePay(draft({}, { box7: 'x', method: '' }), [5, 1], 2025)).toEqual(['W-2 #2 box 7', 'W-2 #2 overtime (choose what the amount is)'])
     expect(unusablePay(draft({}, { codeTP: 'x', codeTT: 'y', method: '' }), [1], 2026)).toEqual(['W-2 #1 box 12 code TP', 'W-2 #1 box 12 code TT'])
     expect(unusablePay(draft({ tips: false, overtime: false }, { box7: 'x', method: '' }), [1], 2025)).toEqual([])
+  })
+})
+
+describe('amounts read from a W-2 and saved ones', () => {
+  const box = (value: number): W2BoxRead => ({ value, confidence: 'agreed', seen: [value], at: { x: 0, y: 0, right: 0, height: 0, page: 1 } })
+  const file = (year: number | null, pay: Partial<Record<W2PayKey, number>>, payUnread: W2PayKey[] = [], ein: string | null = null) => ({
+    ok: true as const, year, employer: null, boxes: {}, copies: 1, notes: [], payUnread, ein,
+    pay: Object.fromEntries(Object.entries(pay).map(([k, v]) => [k, box(v)])),
+  })
+
+  it('fills the card and opens the parts it needs', () => {
+    const d = fillPay(emptyTipsOvertimeDraft(), 3, file(2026, { socialSecurityTips: 9_000.5, codeTP: 8_500, codeTT: 700 }, [], '12-3456789'))
+    expect([d.tips, d.overtime]).toEqual([true, true])
+    expect(payOf(d, 3, 2026)).toEqual({ ein: '12-3456789', socialSecurityTips: 9_000.5, qualifiedTips: 8_500, qualifiedOvertime: 700 })
+    // No answer is assumed, so nothing is deducted yet.
+    expect(answersOf(d)).toEqual({ validSsn: '', listedOccupation: '', voluntary: '', allReported: '', flsa: '' })
+  })
+  it('stays closed for a W-2 with no tips or overtime', () => {
+    expect(fillPay(emptyTipsOvertimeDraft(), 1, file(2026, { socialSecurityTips: 0 }, [], '12-3456789'))).toMatchObject({ tips: false, overtime: false })
+  })
+  it('opens for an amount that was seen but not read, until it is typed or withdrawn', () => {
+    const d = fillPay(emptyTipsOvertimeDraft(), 1, file(2026, {}, ['codeTP', 'codeTT']))
+    expect([d.tips, d.overtime]).toEqual([true, true])
+    expect(stillUnread(d, 1, ['codeTP', 'codeTT'], 2026)).toEqual(['codeTP', 'codeTT'])
+    expect(stillUnread({ ...d, pay: { 1: { ...emptyPay(), codeTP: '0' } } }, 1, ['codeTP', 'codeTT'], 2026)).toEqual(['codeTT'])
+    expect(stillUnread({ ...d, overtime: false }, 1, ['codeTP', 'codeTT'], 2026)).toEqual(['codeTP'])
+    // The 2025 card has no such boxes to type in.
+    expect(stillUnread(d, 1, ['codeTP', 'codeTT'], 2025)).toEqual([])
+  })
+  it('keeps what was already typed on that W-2', () => {
+    const typed: TipsOvertimeDraft = { ...emptyTipsOvertimeDraft(), overtime: true, pay: { 1: { ...emptyPay(), overtime: '900', method: 'half' } } }
+    expect(fillPay(typed, 1, file(2025, { socialSecurityTips: 100 })).pay[1]).toMatchObject({ overtime: '900', method: 'half', box7: '100.00' })
+  })
+
+  it('saves only what the W-2 prints and the card shows, and reads it back', () => {
+    const d: TipsOvertimeDraft = { ...emptyTipsOvertimeDraft(), tips: true, overtime: true, pay: { 1: { ...emptyPay(), box7: '9,000', otherTips: '5', overtime: '300', method: 'half', codeTP: '8,500', codeTT: '700.25', ein: '123456789' } } }
+    const saved = payToSave(d, 1, 2026)
+    expect(saved).toEqual({ ok: true, pay: { socialSecurityTips: 9_000, codeTP: 8_500, codeTT: 700.25, ein: '12-3456789' } })
+    expect(payToSave(d, 1, 2025)).toEqual({ ok: true, pay: { socialSecurityTips: 9_000 } })
+    expect(payToSave({ ...d, tips: false, overtime: false }, 1, 2026)).toEqual({ ok: true, pay: {} })
+    if (saved.ok) expect(payOf(applySavedPay(emptyTipsOvertimeDraft(), 7, saved.pay), 7, 2026)).toEqual({ ein: '12-3456789', socialSecurityTips: 9_000, qualifiedTips: 8_500, qualifiedOvertime: 700.25 })
+    expect(applySavedPay(emptyTipsOvertimeDraft(), 7, {})).toMatchObject({ tips: false, overtime: false })
+  })
+  it('does not save an amount or employer number that cannot be right', () => {
+    const d = (pay: object): TipsOvertimeDraft => ({ ...emptyTipsOvertimeDraft(), tips: true, pay: { 1: { ...emptyPay(), ...pay } } })
+    expect(payToSave(d({ box7: 'abc' }), 1, 2026)).toMatchObject({ ok: false })
+    // A Social Security number typed in box b is never sent.
+    expect(payToSave(d({ ein: '123-45-6789' }), 1, 2026)).toMatchObject({ ok: false })
   })
 })

@@ -49,7 +49,7 @@ const TipsOvertime: React.FC<Props> = ({ year, status, w2s, draft, onChange, amo
     <Card data-testid="tips-overtime">
       <CardHeader className="pb-3"><CardTitle className="text-lg">Tips and overtime</CardTitle></CardHeader>
       <CardContent className="space-y-4">
-        <p className="text-sm text-gray-600">Part of what you earned from tips and overtime can be deducted, so it is not charged federal income tax.</p>
+        <p className="text-sm text-gray-600">Part of what you earned from tips and overtime can be deducted, so it is not charged federal income tax. Uploading your W-2 fills in what is printed on it.</p>
         {status === 'married_separate' ? (
           <p className="text-sm text-gray-700">When married, these deductions need a joint return, so they are not included here.</p>
         ) : (

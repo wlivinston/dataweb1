@@ -11,7 +11,8 @@
 // The user still confirms every box against the picture.
 
 import { crop, eraseLines, evenLight, isSideways, pad, quarterTurn, resize, sharpenContrast, soften, straighten, tiltOf, type GrayImage } from './w2Image';
-import { LABELS, parseW2, type TextItem, type W2BoxKey, type W2BoxRead, type W2Read } from './w2Parse';
+import { LABELS, PAY_NAMES, parseW2, type TextItem, type W2BoxKey, type W2BoxRead, type W2PayKey, type W2Read } from './w2Parse';
+import { shownOnW2 } from './tipsOvertime';
 
 export interface Word {
   text: string;
@@ -23,11 +24,11 @@ export interface Word {
   baseline: number;
 }
 
-/** The text recogniser: `page` for a whole form, `cell` for the digits in one box, `amount` for one number. */
-export type Recognise = (image: GrayImage, as: 'page' | 'cell' | 'amount') => Promise<Word[]>;
+/** The text recogniser: `page` for a whole form, `cell` for the digits in one box, `amount` for one number, `code` for a box 12 code, `number` for an employer number. */
+export type Recognise = (image: GrayImage, as: 'page' | 'cell' | 'amount' | 'code' | 'number') => Promise<Word[]>;
 
 /** Boxes read from a picture, each with the piece of picture it came from. */
-export type W2ScanRead = W2Read & { snippets?: Partial<Record<W2BoxKey, GrayImage>> };
+export type W2ScanRead = W2Read & { snippets?: Partial<Record<W2BoxKey | W2PayKey | 'ein', GrayImage>> };
 
 /** Pixels across the picture that the amounts are read from. */
 const WORKING_WIDTH = 2000;
@@ -36,16 +37,20 @@ const PAGE_SCALE = 0.75;
 /** Readings that must agree before a box is filled. */
 const READINGS = 3;
 const scaled = (w: Word, by: number): Word => ({ text: w.text, left: w.left * by, top: w.top * by, right: w.right * by, bottom: w.bottom * by, baseline: w.baseline * by });
-const NAMES: Record<W2BoxKey, string> = {
+/** Labels looked for in a picture: the six boxes, box 7 and box b. */
+type LabelKey = W2BoxKey | 'socialSecurityTips' | 'ein';
+const NAMES: Record<LabelKey, string> = {
   wages: 'wages, tips, other compensation',
   federalWithheld: 'federal income tax withheld',
   socialSecurityWages: 'social security wages',
   socialSecurityWithheld: 'social security tax withheld',
   medicareWages: 'medicare wages and tips',
   medicareWithheld: 'medicare tax withheld',
+  socialSecurityTips: 'social security tips',
+  ein: 'employer identification number (EIN)',
 };
-/** Near neighbours of the labels, so "Social security tips" is not taken for box 3. */
-const OTHERS = ['social security tips', 'allocated tips', 'dependent care benefits', 'state wages, tips, etc.', 'local wages, tips, etc.', 'state income tax', 'local income tax', 'nonqualified plans', "employee's social security number"];
+/** Near neighbours of the labels, so "State income tax" is not taken for box 2. */
+const OTHERS = ['allocated tips', 'dependent care benefits', 'state wages, tips, etc.', 'local wages, tips, etc.', 'state income tax', 'local income tax', 'nonqualified plans', "employee's social security number"];
 
 /** Letter changes needed to turn one text into another. */
 export function editDistance(a: string, b: string): number {
@@ -61,11 +66,11 @@ export function editDistance(a: string, b: string): number {
 const letters = (text: string) => text.toLowerCase().replace(/[^a-z]/g, '');
 
 /** The box a slightly misread label names, or null. */
-export function labelled(text: string): W2BoxKey | null {
+export function labelled(text: string): LabelKey | null {
   const read = letters(text);
   if (read.length < 12) return null;
   const score = (name: string) => editDistance(read, letters(name)) / letters(name).length;
-  const best = (Object.keys(NAMES) as W2BoxKey[]).map(key => ({ key, d: score(NAMES[key]) })).sort((a, b) => a.d - b.d);
+  const best = (Object.keys(NAMES) as LabelKey[]).map(key => ({ key, d: score(NAMES[key]) })).sort((a, b) => a.d - b.d);
   const other = Math.min(...OTHERS.map(score));
   return best[0].d <= 0.25 && best[0].d < best[1].d && best[0].d < other ? best[0].key : null;
 }
@@ -102,7 +107,7 @@ function phrases(words: Word[]): Word[] {
   return out;
 }
 
-interface Labels { found: Array<{ key: W2BoxKey; at: Word }>; }
+interface Labels { found: Array<{ key: LabelKey; at: Word }>; }
 
 const labelsIn = (words: Word[]): Labels['found'] =>
   phrases(words).flatMap(phrase => {
@@ -154,6 +159,8 @@ async function amountIn(cell: Box, clean: GrayImage, recognise: Recognise): Prom
   const amounts = (await recognise(pad(crop(clean, cell.left, cell.top, cell.right, cell.bottom), margin), 'cell')).filter(w => amountText(w.text));
   if (amounts.length !== 1) return null;
   const [w] = amounts;
+  // Print touching the edge may be the end of a longer number from the next box.
+  if (w.left < margin + (w.bottom - w.top) * 0.3) return null;
   const x = Math.max(0, Math.floor(cell.left)) - margin;
   const y = Math.max(0, Math.floor(cell.top)) - margin;
   return { left: x + w.left, top: y + w.top, right: x + w.right, bottom: y + w.bottom };
@@ -164,22 +171,170 @@ const valueOf = (text: string): number | null => {
   return clean ? Number(clean.replace(/,/g, '')) : null;
 };
 
+/**
+ * Whether a ruled line ran through this print. Erasing the line took part of
+ * a character with it, and every reading then agrees on the damaged shape
+ * (5,278.06 was read four times as 5,278.66).
+ */
+export function lineThrough(at: Box, even: GrayImage, lineless: GrayImage): boolean {
+  const h = at.bottom - at.top;
+  const [x0, x1] = [Math.max(0, Math.round(at.left)), Math.min(even.width, Math.round(at.right))];
+  const [y0, y1] = [Math.max(0, Math.round(at.top - h * 0.2)), Math.min(even.height, Math.round(at.bottom + h * 0.2))];
+  const erased = (x: number, y: number) => (even.data[y * even.width + x] < 185 && lineless.data[y * even.width + x] === 255 ? 1 : 0);
+  for (let x = x0; x < x1; x++) {
+    let n = 0;
+    for (let y = y0; y < y1; y++) n += erased(x, y);
+    if (n > (y1 - y0) * 0.7) return true;
+  }
+  for (let y = Math.round(at.top + h * 0.1); y < at.bottom - h * 0.1; y++) {
+    let n = 0;
+    for (let x = x0; x < x1; x++) n += erased(x, y);
+    if (n > (x1 - x0) * 0.7) return true;
+  }
+  return false;
+}
+
 /** One amount cut out and read again from differently prepared pictures. */
 async function readAlone(at: Box, lineless: GrayImage, clean: GrayImage, recognise: Recognise): Promise<Array<number | null>> {
+  return (await readings(at, lineless, clean, recognise, 'amount')).map(valueOf);
+}
+
+/** The same piece of picture read from four preparations of it, as text. */
+async function readings(at: Box, lineless: GrayImage, clean: GrayImage, recognise: Recognise, as: 'amount' | 'code' | 'number', tight = false): Promise<string[]> {
   const height = at.bottom - at.top;
   // Room for a digit the page reading may have missed at either end.
-  const cut = (image: GrayImage) => crop(image, at.left - height * 1.6, at.top - height * 0.35, at.right + height * 1.2, at.bottom + height * 0.35);
+  // `tight` when `at` already holds all the print, and what is beside it is the form's.
+  const [before, after] = tight ? [0.2, 0.2] : [1.6, 1.2];
+  const cut = (image: GrayImage) => crop(image, at.left - height * before, at.top - height * 0.35, at.right + height * after, at.bottom + height * 0.35);
   const versions = [
     resize(cut(clean), 60 / height),
     resize(cut(clean), 36 / height),
     soften(resize(cut(lineless), 48 / height)),
     resize(cut(lineless), 42 / height),
   ];
-  const values: Array<number | null> = [];
-  for (const version of versions) {
-    values.push(valueOf((await recognise(pad(version, 24), 'amount')).map(w => w.text).join('')));
+  const texts: string[] = [];
+  for (const version of versions) texts.push((await recognise(pad(version, 24), as)).map(w => w.text).join(''));
+  return texts;
+}
+
+/**
+ * Where the IRS form prints each label, in points: the end of its last word, and
+ * the middle of the line. (Its start is no guide: the box number is often misread.)
+ */
+const PRINTED: Partial<Record<LabelKey, [end: number, middle: number]>> = {
+  wages: [442.7, 65.4],
+  federalWithheld: [558.9, 65.4],
+  socialSecurityWages: [416.3, 89.4],
+  socialSecurityWithheld: [556.3, 89.4],
+  medicareWages: [427.0, 113.4],
+  medicareWithheld: [539.8, 113.4],
+  socialSecurityTips: [407.4, 137.4],
+};
+/** Box 12's four rows on that form: the code, then the amount. */
+const ROWS = [192, 216, 240, 264].map(top => ({ top, bottom: top + 11, code: [459, 489], amount: [488, 575] }));
+
+/** Least squares for v = a*x + b*y + c. */
+function plane(points: Array<{ x: number; y: number; v: number }>): ((x: number, y: number) => number) | null {
+  const n = points.length;
+  const mean = (f: (p: typeof points[number]) => number) => points.reduce((s, p) => s + f(p), 0) / n;
+  const [mx, my, mv] = [mean(p => p.x), mean(p => p.y), mean(p => p.v)];
+  const sum = (f: (p: typeof points[number]) => number) => points.reduce((s, p) => s + f(p), 0);
+  const [xx, yy, xy] = [sum(p => (p.x - mx) ** 2), sum(p => (p.y - my) ** 2), sum(p => (p.x - mx) * (p.y - my))];
+  const [xv, yv] = [sum(p => (p.x - mx) * (p.v - mv)), sum(p => (p.y - my) * (p.v - mv))];
+  const det = xx * yy - xy * xy;
+  if (n < 4 || det < 1) return null;
+  const a = (xv * yy - yv * xy) / det;
+  const b = (yv * xx - xv * xy) / det;
+  return (x, y) => mv + a * (x - mx) + b * (y - my);
+}
+
+/**
+ * What is printed in a box 12 cell, without the form's own marks: the small
+ * upright "Code" and the ruled line between code and amount. Null when the
+ * cell is empty.
+ */
+function printIn(image: GrayImage, cell: Box, point: number, what: 'code' | 'amount'): Box | null {
+  const [x0, x1] = [Math.max(0, Math.round(cell.left)), Math.min(image.width, Math.round(cell.right))];
+  const [y0, y1] = [Math.max(0, Math.round(cell.top)), Math.min(image.height, Math.round(cell.bottom))];
+  const gap = what === 'code' ? 2 : 0.8;
+  const groups: Box[] = [];
+  for (let x = x0; x < x1; x++) {
+    let [top, bottom] = [Infinity, -1];
+    for (let y = y0; y < y1; y++) if (image.data[y * image.width + x] < 128) { top = Math.min(top, y); bottom = y; }
+    if (bottom < 0) continue;
+    const last = groups[groups.length - 1];
+    if (last && x - last.right <= point * gap) {
+      last.right = x + 1;
+      last.top = Math.min(last.top, top);
+      last.bottom = Math.max(last.bottom, bottom + 1);
+    } else groups.push({ left: x, right: x + 1, top, bottom: bottom + 1 });
   }
-  return values;
+  const print = groups.filter(({ left, right, top, bottom }) => what === 'code'
+    ? right - left >= point * 4 && bottom - top >= point * 4
+    // Every mark counts, so that a leading "1" is never dropped - except the ruled line.
+    : !(right - left < point * 2 && bottom - top > point * 10));
+  // The ruled line run together with a digit would be read as a 1.
+  if (what === 'amount' && print.some(g => g.bottom - g.top > point * 10)) return null;
+  if (!print.some(g => g.bottom - g.top >= point * 4)) return null;
+  return print.reduce((a, b) => ({ left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), top: Math.min(a.top, b.top), bottom: Math.max(a.bottom, b.bottom) }));
+}
+
+type Coded = { value: number; at: Box } | 'unclear' | null;
+
+/**
+ * Codes TP and TT in box 12. The labels already found say where the IRS form's
+ * rows are; a form laid out differently does not fit them and is left alone.
+ * The code and its amount are each read four times, and each must agree.
+ */
+async function codedIn(labels: Labels['found'], even: GrayImage, lineless: GrayImage, clean: GrayImage, recognise: Recognise): Promise<Record<'TP' | 'TT', Coded>> {
+  const out: Record<'TP' | 'TT', Coded> = { TP: null, TT: null };
+  const seen = new Set<LabelKey>();
+  const known = labels.flatMap(({ key, at }) => {
+    const spot = PRINTED[key];
+    if (!spot || seen.has(key)) return [];
+    seen.add(key);
+    return [{ x: spot[0], y: spot[1], end: at.right, middle: (at.top + at.bottom) / 2 }];
+  });
+  const toX = plane(known.map(k => ({ x: k.x, y: k.y, v: k.end })));
+  const toY = plane(known.map(k => ({ x: k.x, y: k.y, v: k.middle })));
+  if (!toX || !toY) return out;
+  const point = toX(400, 100) - toX(399, 100);
+  if (point <= 0 || known.some(k => Math.abs(toX(k.x, k.y) - k.end) > point * 4 || Math.abs(toY(k.x, k.y) - k.middle) > point * 3)) return out;
+
+  for (const row of ROWS) {
+    const cell = ([x0, x1]: number[]): Box => ({
+      left: toX(x0, row.top), right: toX(x1, row.top), top: toY((x0 + x1) / 2, row.top) - point, bottom: toY((x0 + x1) / 2, row.bottom) + point * 1.5,
+    });
+    const codeAt = printIn(clean, cell(row.code), point, 'code');
+    if (!codeAt) continue;
+    const codes = (await readings(codeAt, lineless, clean, recognise, 'code', true)).filter(c => c !== '');
+    const ours = codes.filter((c): c is 'TP' | 'TT' => c === 'TP' || c === 'TT');
+    if (ours.length === 0) continue;
+    // A row that might be TP or TT, but is not surely one of them.
+    if (codes.length < READINGS || new Set(codes).size > 1) {
+      if (ours.length >= 2) for (const code of new Set(ours)) out[code] ??= 'unclear';
+      continue;
+    }
+    const [code] = ours;
+    const place = printIn(clean, cell(row.amount), point, 'amount');
+    const values = place ? (await readings(place, lineless, clean, recognise, 'amount', true)).map(valueOf).filter((v): v is number => v !== null) : [];
+    const sure = place && !lineThrough(place, even, lineless) && values.length >= READINGS && new Set(values).size === 1 && out[code] === null;
+    out[code] = sure ? { value: values[0], at: { ...place, left: codeAt.left } } : 'unclear';
+  }
+  return out;
+}
+
+const EIN = /^\d{2}-\d{7}$/;
+
+/** Box b, under its own label and only in the shape 12-3456789. */
+async function einUnder(labels: Labels['found'], words: Word[], even: GrayImage, lineless: GrayImage, clean: GrayImage, recognise: Recognise): Promise<{ value: string; at: Box } | null> {
+  const label = labels.find(l => l.key === 'ein')?.at;
+  if (!label) return null;
+  const h = label.bottom - label.top;
+  const under = words.filter(w => (w.text.match(/\d/g) ?? []).length >= 7 && w.left > label.left - h * 3 && w.left < label.right + h * 14 && w.top > label.top + h * 0.6 && w.top < label.bottom + h * 2.4);
+  if (under.length !== 1 || lineThrough(under[0], even, lineless)) return null;
+  const read = (await readings(under[0], lineless, clean, recognise, 'number')).concat(under[0].text).filter(t => EIN.test(t));
+  return read.length >= READINGS && new Set(read).size === 1 ? { value: read[0], at: under[0] } : null;
 }
 
 /** Read a W-2 from a grey picture. */
@@ -222,11 +377,20 @@ export async function readW2Picture(original: GrayImage, recognise: Recognise): 
   const page = parseW2(toItems(words, labels, perPoint));
 
   const boxes: Partial<Record<W2BoxKey, W2BoxRead>> = {};
-  const snippets: Partial<Record<W2BoxKey, GrayImage>> = {};
+  const snippets: NonNullable<W2ScanRead['snippets']> = {};
   const notes: string[] = [];
   const lines = phrases(words);
   const lineless = eraseLines(even);
-  for (const [key, , box] of LABELS) {
+  const snippetOf = (at: Box) => {
+    const height = at.bottom - at.top;
+    return crop(even, at.left - height * 2, at.top - height * 1.8, at.right + height * 2, at.bottom + height * 0.8);
+  };
+  const boxOf = (value: number, at: Box): W2BoxRead => ({
+    value, confidence: 'agreed', seen: [value],
+    at: { x: at.left / perPoint, y: -at.bottom / perPoint, right: at.right / perPoint, height: (at.bottom - at.top) / perPoint, page: 1 },
+  });
+  /** The amount under a box's label: read, there but not clear, or not there. */
+  const amountUnder = async (key: LabelKey): Promise<{ value: number; at: Box } | 'unclear' | null> => {
     // A sheet may repeat the form; up to two copies are read and must agree.
     const seen: number[] = [];
     let where: Box | null = null;
@@ -236,31 +400,64 @@ export async function readW2Picture(original: GrayImage, recognise: Recognise): 
       if (!cell) continue;
       const onPage = lines.filter(w => amountText(w.text) && startsIn(w, cell));
       const place: Box | null = onPage.length === 1 ? onPage[0] : onPage.length > 1 ? null : await amountIn(cell, clean, recognise);
-      if (!place) continue;
-      const readings = await readAlone(place, lineless, clean, recognise);
-      if (onPage.length === 1) readings.push(valueOf(onPage[0].text));
-      const values = readings.filter((v): v is number => v !== null);
-      if (values.length < READINGS || new Set(values).size > 1) { unclear = true; continue; }
-      seen.push(values[0]);
+      if (!place) {
+        // Something is printed there, but it does not make one amount.
+        const inside = { left: label.at.left, right: cell.right, top: label.at.bottom + labelHeight * 0.4, bottom: cell.bottom - labelHeight * 0.5 };
+        if (onPage.length > 1 || printIn(clean, inside, perPoint, 'code')) unclear = true;
+        continue;
+      }
+      if (lineThrough(place, even, lineless)) { unclear = true; continue; }
+      const values = await readAlone(place, lineless, clean, recognise);
+      if (onPage.length === 1) values.push(valueOf(onPage[0].text));
+      const read = values.filter((v): v is number => v !== null);
+      if (read.length < READINGS || new Set(read).size > 1) { unclear = true; continue; }
+      seen.push(read[0]);
       where ??= place;
     }
-    if (!where || new Set(seen).size > 1) {
-      notes.push(unclear || seen.length > 0 ? `Box ${box} was not clear enough to read. Type it in from your W-2.` : `Box ${box} could not be read. Type it in from your W-2.`);
+    if (!where || new Set(seen).size > 1) return unclear || seen.length > 0 ? 'unclear' : null;
+    return { value: seen[0], at: where };
+  };
+
+  for (const [key, , box] of LABELS) {
+    const found = await amountUnder(key);
+    if (found === null || found === 'unclear') {
+      notes.push(found ? `Box ${box} was not clear enough to read. Type it in from your W-2.` : `Box ${box} could not be read. Type it in from your W-2.`);
       continue;
     }
-    const height = where.bottom - where.top;
-    boxes[key] = {
-      value: seen[0], confidence: 'agreed', seen,
-      at: { x: where.left / perPoint, y: -where.bottom / perPoint, right: where.right / perPoint, height: height / perPoint, page: 1 },
-    };
-    snippets[key] = crop(even, where.left - height * 2, where.top - height * 1.8, where.right + height * 2, where.bottom + height * 0.8);
+    boxes[key] = boxOf(found.value, found.at);
+    snippets[key] = snippetOf(found.at);
   }
-  checkShares(boxes, notes);
-  return { ok: true, year: page.ok ? page.year : null, employer: (page.ok && page.employer?.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}.)]+$/gu, '')) || null, boxes, copies: 1, notes, snippets };
+
+  const pay: Partial<Record<W2PayKey, W2BoxRead>> = {};
+  const payUnread: W2PayKey[] = [];
+  const keep = (key: W2PayKey, found: { value: number; at: Box } | 'unclear' | null) => {
+    if (found === 'unclear') {
+      payUnread.push(key);
+      notes.push(`${PAY_NAMES[key]} was not clear enough to read. Type it in from your W-2.`);
+    } else if (found) {
+      pay[key] = boxOf(found.value, found.at);
+      snippets[key] = snippetOf(found.at);
+    }
+  };
+  keep('socialSecurityTips', await amountUnder('socialSecurityTips'));
+  const year = page.ok ? page.year : null;
+  if (year === null || shownOnW2(year)) {
+    const coded = await codedIn(labels, even, lineless, clean, recognise);
+    keep('codeTP', coded.TP);
+    keep('codeTT', coded.TT);
+    if (!coded.TP || !coded.TT) {
+      const missing = [!coded.TP && 'TP', !coded.TT && 'TT'].filter(Boolean).join(' or ');
+      notes.push(`No code ${missing} was found in box 12. If your W-2 has one, type its amount under Tips and overtime.`);
+    }
+  }
+  const number = await einUnder(labels, words, even, lineless, clean, recognise);
+  if (number) snippets.ein = snippetOf(number.at);
+  checkShares(boxes, notes, pay.socialSecurityTips?.value ?? 0);
+  return { ok: true, year, employer: (page.ok && page.employer?.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}.)]+$/gu, '')) || null, boxes, pay, payUnread, ein: number?.value ?? null, copies: 1, notes, snippets };
 }
 
 /** Box 4 is 6.2% of boxes 3 and 7; box 6 is 1.45% of box 5, plus 0.9% above $200,000. */
-export function checkShares(boxes: Partial<Record<W2BoxKey, W2BoxRead>>, notes: string[]): void {
+export function checkShares(boxes: Partial<Record<W2BoxKey, W2BoxRead>>, notes: string[], tips = 0): void {
   const check = (wages: W2BoxKey, tax: W2BoxKey, expected: (w: number) => number, text: string) => {
     const w = boxes[wages];
     const t = boxes[tax];
@@ -270,6 +467,8 @@ export function checkShares(boxes: Partial<Record<W2BoxKey, W2BoxRead>>, notes: 
     t.confidence = 'conflict';
     notes.push(text);
   };
-  check('socialSecurityWages', 'socialSecurityWithheld', w => w * 0.062, 'Box 4 is not 6.2% of box 3. That is right only if you have tips in box 7; check both against your W-2.');
+  check('socialSecurityWages', 'socialSecurityWithheld', w => (w + tips) * 0.062, tips > 0
+    ? 'Box 4 is not 6.2% of boxes 3 and 7 together. Check all three against your W-2.'
+    : 'Box 4 is not 6.2% of box 3. That is right only if you have tips in box 7; check both against your W-2.');
   check('medicareWages', 'medicareWithheld', w => w * 0.0145 + Math.max(0, w - 200_000) * 0.009, 'Box 6 is not 1.45% of box 5. Check both against your W-2.');
 }

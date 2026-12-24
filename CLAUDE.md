@@ -191,7 +191,8 @@ Revenue Procedure figures, sources, and hand-worked cases.
 only on upload, worker from our bundle) reads the PDF's text in the browser; each box's amount
 is the money text nearest its label, below it or on its line, and nearer to it than to any
 other label. Every copy on the page is read and they must agree, or the box is flagged. A box
-not found stays empty; a PDF without a W-2 title is refused. The SSN
+not found stays empty; a PDF without a W-2 title is refused. Labels of boxes that are not read still own the amounts under
+them (a filled box 8 used to be read as an empty box 6). The SSN
 is never read. Boxes read from a PDF are marked and the estimate is withheld until the user
 ticks that they checked them. `w2Read.test.ts` builds W-2 PDFs with jsPDF and reads them back
 through the real pdf.js extraction.
@@ -203,14 +204,22 @@ no reading is trusted alone: the picture is evened, straightened and its ruled l
 find boxes; each amount is cut out and read four more times; a box is filled only when **at least three readings agree
 and none differs**, else it is empty with a note. An amount counts only **inside its own column under its own label**:
 `parseW2`'s nearest-label rule credited box 6's amount to box 5 when label 6 was unread, and all readings agreed.
-Boxes 4 and 6 are checked against 6.2% and 1.45%. A box that could not be read must be typed before the user can
+Boxes 4 and 6 are checked against 6.2% (of boxes 3 and 7) and 1.45%.
+A number that a ruled line runs through is left empty (`lineThrough`): erasing the line damages a digit, and then every
+reading agrees on the same wrong value. A box that could not be read must be typed before the user can
 confirm (an empty box counts as $0). Changing any of this: re-measure on pictures with known amounts, and any wrong
 value is a failure; blanks are fine.
+
+**Box 7, box 12 codes TP and TT, and box b** are read too, into the tips and overtime card (`fillPay`), which opens but
+answers none of its questions. They are separate from the six boxes (`pay`, `payUnread`, `ein`): most W-2s have none, so
+absence is not a fault, but one that is seen and not read must be typed before the W-2 can be confirmed. In a picture the
+box 12 rows are placed from the labels' positions on the IRS form (`PRINTED`, `ROWS`); a form laid out otherwise is left
+alone, and the note says no code was found. The employer number is read only as 12-3456789 under its own label.
 
 **Saved W-2s** (`backend/modules/tax`, `/api/v1/tax/w2s`, `lib/taxDocuments.ts`): optional "Save
 to my account". The whole W-2 is one fieldCrypto value in `tax_documents.payload` (a CHECK
 constraint rejects anything not `enc:v1:`), and it is refused with 503 rather than stored in the
-clear. Only the six boxes, employer and owner are accepted; any other field - an SSN above all -
+clear. Only boxes 1-7, codes TP and TT, the employer's name and number, and the owner are accepted; any other field - an SSN above all -
 is a 400. Every route needs **two-factor sign-in** (`req.user.aal === 'aal2'`, else 403
 `TWO_FACTOR_REQUIRED`, audited); audit records carry the year, never amounts or employer.
 

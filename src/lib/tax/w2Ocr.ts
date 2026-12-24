@@ -11,7 +11,9 @@ import { readW2Picture, type Recognise, type W2ScanRead, type Word } from './w2S
 /** Where vite.config.ts serves the recogniser's English data. */
 export const LANGUAGE_PATH = '/ocr/eng-4.0.0-best-int';
 
-const MODES = { page: '11', cell: '6', amount: '7' } as const;
+const MODES = { page: '11', cell: '6', amount: '7', code: '7', number: '7' } as const;
+const DIGITS = '0123456789.,';
+const LETTERS = { page: '', cell: DIGITS, amount: DIGITS, code: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', number: '0123456789-' } as const;
 
 interface Box { x0: number; y0: number; x1: number; y1: number }
 interface OcrPage {
@@ -30,7 +32,7 @@ export const wordsOf = (page: OcrPage): Word[] =>
   })))));
 
 export const recogniserFrom = (worker: OcrWorker, wrap: (bmp: Uint8Array) => unknown): Recognise => async (image, as) => {
-  await worker.setParameters({ tessedit_pageseg_mode: MODES[as], tessedit_char_whitelist: as === 'page' ? '' : '0123456789.,' });
+  await worker.setParameters({ tessedit_pageseg_mode: MODES[as], tessedit_char_whitelist: LETTERS[as] });
   return wordsOf((await worker.recognize(wrap(toBmp(image)) as never, {}, { blocks: true, text: false })).data);
 };
 
