@@ -18,6 +18,7 @@ const ACTIONS = new Set([
   'dataset.delete', 'dataset.list', 'analytics.query',
   'auth.mfa_required', 'auth.mfa_verify',
   'tax.w2.save', 'tax.w2.list', 'tax.w2.delete',
+  'tax.1099.save', 'tax.1099.list', 'tax.1099.delete',
 ]);
 
 const OUTCOMES = new Set(['ok', 'denied', 'error']);
