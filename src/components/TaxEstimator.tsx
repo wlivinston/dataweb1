@@ -11,7 +11,7 @@ import { useAuth } from '@/hooks/useAuth'
 import Form1040Panel from '@/components/Form1040Panel'
 import EarnedIncomeQuestions from '@/components/EarnedIncomeQuestions'
 import InvestmentIncome from '@/components/InvestmentIncome'
-import { statementsFrom, unreadable1099Boxes, type Form1099Draft } from '@/lib/tax/investmentDrafts'
+import { hasBlockingBox, notChecked, statementsFrom, unreadable1099Boxes, type Form1099Draft } from '@/lib/tax/investmentDrafts'
 import TipsOvertime from '@/components/TipsOvertime'
 import { shownOnW2 } from '@/lib/tax/tipsOvertime'
 import { PAY_NAMES, type W2PayKey } from '@/lib/tax/w2Parse'
@@ -182,7 +182,8 @@ const TaxEstimator: React.FC = () => {
   const payRead = (draft: W2Draft) => (pdfFills[draft.id]?.pay ?? []).filter(p => p.key !== 'ein' || (shownOnW2(year) && (tipsOvertime.tips || tipsOvertime.overtime)))
   const toType = (draft: W2Draft) => [...unread(draft).map(b => `box ${b.box}`), ...unreadPay(draft).map(key => `${PAY_NAMES[key].replace(/^B/, 'b')} (under Tips and overtime)`)]
   const notConfirmed = (draft: W2Draft) => Boolean(pdfFills[draft.id]) && (!pdfFills[draft.id].confirmed || toType(draft).length > 0)
-  const unconfirmed = drafts.some(notConfirmed)
+  const w2Unconfirmed = drafts.some(notConfirmed)
+  const unconfirmed = w2Unconfirmed || forms1099.some(d => notChecked(d, year))
 
   const valuesOf = (draft: W2Draft): SavedW2Values | null => {
     const values: Partial<SavedW2Values> = { employer: draft.employer.trim() || null, owner: draft.owner }
@@ -573,7 +574,7 @@ const TaxEstimator: React.FC = () => {
             amounts={{ tips: estimate.ok ? estimate.detail.tips?.deduction ?? 0 : 0, overtime: estimate.ok ? estimate.detail.overtime?.deduction ?? 0 : 0 }}
           />
 
-          <InvestmentIncome drafts={forms1099} onChange={setForms1099} />
+          <InvestmentIncome year={year} drafts={forms1099} onChange={setForms1099} />
 
           {estimate.ok && estimate.detail.mayQualifyForEic && status !== 'married_separate' && (
             <EarnedIncomeQuestions
@@ -599,7 +600,9 @@ const TaxEstimator: React.FC = () => {
             <Card className="border-amber-200 bg-amber-50" data-testid="tax-unconfirmed">
               <CardContent className="pt-4 flex gap-2 text-sm text-amber-900">
                 <Info className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-                Check the boxes read from your W-2 and tick &quot;I have checked these boxes against my W-2&quot; to see the estimate.
+                {w2Unconfirmed
+                  ? <>Check the boxes read from your W-2 and tick &quot;I have checked these boxes against my W-2&quot; to see the estimate.</>
+                  : <>Check the boxes read from your 1099 under Interest and dividends, and tick that you have, to see the estimate.</>}
               </CardContent>
             </Card>
           ) : !estimate.ok ? (
@@ -653,7 +656,7 @@ const TaxEstimator: React.FC = () => {
         </div>
       </div>
 
-      {!unconfirmed && unreadable.length === 0 && estimate.ok && <Form1040Panel input={input} />}
+      {!unconfirmed && unreadable.length === 0 && estimate.ok && <Form1040Panel input={input} blockingBox={hasBlockingBox(forms1099)} />}
     </div>
   )
 }
