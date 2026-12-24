@@ -1,5 +1,6 @@
 const { randomUUID } = require('crypto');
 const { query } = require('../../config/database');
+const { lockTable } = require('../../config/rowSecurity');
 const logger = require('../../config/logger');
 const { ApiError } = require('../common/apiError');
 
@@ -50,12 +51,11 @@ async function ensureReady() {
       )`,
       []
     );
+    await lockTable('tax_documents');
     await query(`CREATE INDEX IF NOT EXISTS idx_tax_documents_owner ON tax_documents (owner_id, tax_year, created_at)`, []);
     const [state] = (await query(
-      `SELECT c.relrowsecurity AS row_security,
-              COALESCE((SELECT pg_get_constraintdef(k.oid) FROM pg_constraint k
-                        WHERE k.conrelid = c.oid AND k.conname = 'tax_documents_kind_check'), '') AS kinds
-       FROM pg_class c WHERE c.oid = 'tax_documents'::regclass`,
+      `SELECT COALESCE((SELECT pg_get_constraintdef(k.oid) FROM pg_constraint k
+                        WHERE k.conrelid = 'tax_documents'::regclass AND k.conname = 'tax_documents_kind_check'), '') AS kinds`,
       []
     )).rows;
     // A table made when only W-2s were kept refuses any other kind.
@@ -67,9 +67,6 @@ async function ensureReady() {
         []
       );
     }
-    // Supabase serves every table without row security to anyone holding the
-    // site's public key. This server owns the table, so it is not affected.
-    if (!state.row_security) await query(`ALTER TABLE tax_documents ENABLE ROW LEVEL SECURITY`, []);
     durableEnabled = true;
     logger.info('using durable database-backed tax document storage');
     initialized = true;

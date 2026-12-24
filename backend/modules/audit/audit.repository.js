@@ -1,4 +1,5 @@
 const { query } = require('../../config/database');
+const { lockTable } = require('../../config/rowSecurity');
 const logger = require('../../config/logger');
 
 /**
@@ -45,6 +46,7 @@ async function initializeDurableStore() {
     )`,
     []
   );
+  await lockTable('audit_events');
   await query(
     `CREATE INDEX IF NOT EXISTS idx_audit_events_actor_time
      ON audit_events (actor_id, occurred_at DESC)`,
