@@ -35,7 +35,7 @@ const WORKING_WIDTH = 2000;
 /** The whole page is read smaller: it only has to find the boxes, and it is slow. */
 const PAGE_SCALE = 0.75;
 /** Readings that must agree before a box is filled. */
-const READINGS = 3;
+export const READINGS = 3;
 const scaled = (w: Word, by: number): Word => ({ text: w.text, left: w.left * by, top: w.top * by, right: w.right * by, bottom: w.bottom * by, baseline: w.baseline * by });
 /** Labels looked for in a picture: the six boxes, box 7 and box b. */
 type LabelKey = W2BoxKey | 'socialSecurityTips' | 'ein';
@@ -81,7 +81,7 @@ export function amountText(text: string): string | null {
   return /^(\d{1,3}(,\d{3})+|\d+)\.\d{2}$/.test(clean) ? clean : null;
 }
 
-const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? 0;
+export const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? 0;
 
 /** Words of one line, joined where they stand close together. */
 function phrases(words: Word[]): Word[] {
@@ -130,7 +130,7 @@ const looksLikeW2 = (words: Word[]) => phrases(words).some(p => /w[a-z]?ge\s*and
 
 const UNREADABLE = 'The W-2 could not be read from this picture. Try again in good light, with the page flat and filling the picture, or type the boxes in by hand.';
 
-interface Box { left: number; top: number; right: number; bottom: number }
+export interface Box { left: number; top: number; right: number; bottom: number }
 
 /**
  * The space under a label where its amount is printed. It ends where the next
@@ -166,7 +166,7 @@ async function amountIn(cell: Box, clean: GrayImage, recognise: Recognise): Prom
   return { left: x + w.left, top: y + w.top, right: x + w.right, bottom: y + w.bottom };
 }
 
-const valueOf = (text: string): number | null => {
+export const valueOf = (text: string): number | null => {
   const clean = amountText(text);
   return clean ? Number(clean.replace(/,/g, '')) : null;
 };
@@ -200,7 +200,7 @@ async function readAlone(at: Box, lineless: GrayImage, clean: GrayImage, recogni
 }
 
 /** The same piece of picture read from four preparations of it, as text. */
-async function readings(at: Box, lineless: GrayImage, clean: GrayImage, recognise: Recognise, as: 'amount' | 'code' | 'number', tight = false): Promise<string[]> {
+export async function readings(at: Box, lineless: GrayImage, clean: GrayImage, recognise: Recognise, as: 'amount' | 'code' | 'number', tight = false): Promise<string[]> {
   const height = at.bottom - at.top;
   // Room for a digit the page reading may have missed at either end.
   // `tight` when `at` already holds all the print, and what is beside it is the form's.
@@ -234,7 +234,7 @@ const PRINTED: Partial<Record<LabelKey, [end: number, middle: number]>> = {
 const ROWS = [192, 216, 240, 264].map(top => ({ top, bottom: top + 11, code: [459, 489], amount: [488, 575] }));
 
 /** Least squares for v = a*x + b*y + c. */
-function plane(points: Array<{ x: number; y: number; v: number }>): ((x: number, y: number) => number) | null {
+export function plane(points: Array<{ x: number; y: number; v: number }>): ((x: number, y: number) => number) | null {
   const n = points.length;
   const mean = (f: (p: typeof points[number]) => number) => points.reduce((s, p) => s + f(p), 0) / n;
   const [mx, my, mv] = [mean(p => p.x), mean(p => p.y), mean(p => p.v)];
@@ -337,12 +337,13 @@ async function einUnder(labels: Labels['found'], words: Word[], even: GrayImage,
   return read.length >= READINGS && new Set(read).size === 1 ? { value: read[0], at: under[0] } : null;
 }
 
-/** Read a W-2 from a grey picture. */
-export async function readW2Picture(original: GrayImage, recognise: Recognise): Promise<W2ScanRead> {
-  if (Math.max(original.width, original.height) < 700) {
-    return { ok: false, reason: 'This picture is too small to read safely. Use a larger one, or type the boxes in by hand.' };
-  }
-  let prepared: { even: GrayImage; clean: GrayImage; words: Word[]; labels: Labels['found'] } | null = null;
+export const tooSmall = (picture: GrayImage) => Math.max(picture.width, picture.height) < 700;
+
+interface Prepared<L> { even: GrayImage; clean: GrayImage; words: Word[]; labels: L[] }
+
+/** The picture upright, straight and evenly lit, with the labels found on it. */
+export async function prepare<L>(original: GrayImage, recognise: Recognise, find: (words: Word[]) => L[], enough: number): Promise<Prepared<L>> {
+  let prepared: Prepared<L> | null = null;
   // The likeliest way up first, then the other ways a phone may have been held.
   const trial = evenLight(resize(original, Math.min(1, 1400 / Math.max(original.width, original.height))));
   const sideways = isSideways(eraseLines(straighten(trial, tiltOf(trial))));
@@ -362,11 +363,19 @@ export async function readW2Picture(original: GrayImage, recognise: Recognise): 
     const even = evenLight(straighten(sized, tiltOf(rough)));
     const clean = sharpenContrast(eraseLines(soften(even)));
     const words = (await recognise(resize(clean, PAGE_SCALE), 'page')).map(w => scaled(w, 1 / PAGE_SCALE));
-    const labels = labelsIn(words);
+    const labels = find(words);
     if (!prepared || labels.length > prepared.labels.length) prepared = { even, clean, words, labels };
-    if (labels.length >= 3) break;
+    if (labels.length >= enough) break;
   }
-  const { even, clean, words, labels } = prepared!;
+  return prepared!;
+}
+
+/** Read a W-2 from a grey picture. */
+export async function readW2Picture(original: GrayImage, recognise: Recognise): Promise<W2ScanRead> {
+  if (tooSmall(original)) {
+    return { ok: false, reason: 'This picture is too small to read safely. Use a larger one, or type the boxes in by hand.' };
+  }
+  const { even, clean, words, labels } = await prepare(original, recognise, labelsIn, 3);
   if (labels.length < 2) return { ok: false, reason: UNREADABLE };
   if (!looksLikeW2(words)) {
     return { ok: false, reason: 'This does not look like a W-2 (no "Wage and Tax Statement"). Type the boxes in by hand.' };

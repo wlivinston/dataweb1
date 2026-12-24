@@ -53,7 +53,8 @@ const Tick: React.FC<{ checked: boolean; onChange: (checked: boolean) => void; c
  * details live in this component's state only: never sent, never saved, and
  * gone when the page is left.
  */
-const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
+/** `blockingBox`: a 1099 read from a file has an amount in a box that these forms do not cover. */
+const Form1040Panel: React.FC<{ input: TaxInput; blockingBox?: boolean }> = ({ input, blockingBox = false }) => {
   const [open, setOpen] = useState(false)
   const [details, setDetails] = useState<FilingDetails>(emptyFilingDetails)
   const [entered, setEntered] = useState<DependentDetails[]>([])
@@ -88,7 +89,7 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
   }, [input])
   const has1099s = (input.interest?.length ?? 0) + (input.dividends?.length ?? 0) > 0
 
-  const result = useMemo(() => buildReturn(input, { ...details, dependents }), [input, details, dependents])
+  const result = useMemo(() => buildReturn(input, { ...details, dependents, ...(blockingBox && { otherBoxes: 'yes' as const }) }), [input, details, dependents, blockingBox])
 
   const set = <K extends keyof FilingDetails>(key: K, value: FilingDetails[K]) => { setDone(null); setDetails(d => ({ ...d, [key]: value })) }
   const setPerson = (who: 'you' | 'spouse', key: keyof PersonDetails, value: string) => set(who, { ...details[who], [key]: value })
@@ -228,7 +229,9 @@ const Form1040Panel: React.FC<{ input: TaxInput }> = ({ input }) => {
               )}
               <YesNo name="foreign-trust" value={details.foreignTrust} onChange={v => set('foreignTrust', v)}
                 legend={`During ${input.year}, did you receive a distribution from a foreign trust, or were you the grantor of, or transferor to, one?`} />
-              {has1099s && (
+              {blockingBox ? (
+                <p className="text-sm text-amber-800">A 1099 you uploaded has an amount in a box these forms do not cover, so they cannot be made. See its card above.</p>
+              ) : has1099s && (
                 <YesNo name="other-boxes" value={details.otherBoxes} onChange={v => set('otherBoxes', v)}
                   legend="Do any of your 1099s have an amount in 1099-INT box 9 or 10, or 1099-DIV box 2b, 2c, 2d or 13?" />
               )}

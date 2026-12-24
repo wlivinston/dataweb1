@@ -6,7 +6,7 @@
 // Loaded only when someone uploads a picture.
 
 import { toBmp, toGray, type GrayImage } from './w2Image';
-import { readW2Picture, type Recognise, type W2ScanRead, type Word } from './w2Scan';
+import type { Recognise, Word } from './w2Scan';
 
 /** Where vite.config.ts serves the recogniser's English data. */
 export const LANGUAGE_PATH = '/ocr/eng-4.0.0-best-int';
@@ -52,8 +52,8 @@ export function grayFrom(source: CanvasImageSource, width: number, height: numbe
   return toGray(context.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
 }
 
-/** Read the first of these pictures that is a W-2. */
-export async function readPictures(pictures: GrayImage[]): Promise<W2ScanRead> {
+/** Start the text recogniser, use it, and shut it down. */
+export async function withRecogniser<T>(work: (recognise: Recognise) => Promise<T>): Promise<T> {
   const [{ createWorker }, worker, core] = await Promise.all([
     import('tesseract.js'),
     import('tesseract.js/dist/worker.min.js?url'),
@@ -67,13 +67,7 @@ export async function readPictures(pictures: GrayImage[]): Promise<W2ScanRead> {
     cacheMethod: 'none',
   });
   try {
-    const recognise = recogniserFrom(ocr as unknown as OcrWorker, bmp => new Blob([bmp as BlobPart], { type: 'image/bmp' }));
-    let result: W2ScanRead = { ok: false, reason: 'There is no picture to read.' };
-    for (const picture of pictures) {
-      result = await readW2Picture(picture, recognise);
-      if (result.ok) break;
-    }
-    return result;
+    return await work(recogniserFrom(ocr as unknown as OcrWorker, bmp => new Blob([bmp as BlobPart], { type: 'image/bmp' })));
   } finally {
     await ocr.terminate();
   }

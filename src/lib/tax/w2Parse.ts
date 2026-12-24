@@ -86,9 +86,9 @@ const EIN_LABEL = /employer('?s)?\s+(federal\s+)?(identification|id)\s+(number|n
 const STATE_ID_LABEL = /employer'?s\s+state/;
 const EIN = /(?:^|\s)(\d{2}-\d{7})$/;
 
-const MONEY = /^\$?\s*(\d{1,3}(?:,\d{3})+|\d+)\.(\d{2})$/;
+export const MONEY = /^\$?\s*(\d{1,3}(?:,\d{3})+|\d+)\.(\d{2})$/;
 
-interface Run {
+export interface Run {
   text: string;
   norm: string;
   x: number;
@@ -103,8 +103,9 @@ const normalise = (text: string) => text.toLowerCase().replace(/[‘’]/g, "'")
 /**
  * Join text items that sit on one line close together into runs: generators
  * split a label like "Wages, tips, other compensation" into several items.
+ * An item matching `startsNew` always begins a run of its own.
  */
-export function toRuns(items: TextItem[]): Run[] {
+export function toRuns(items: TextItem[], startsNew?: RegExp): Run[] {
   const usable = items.filter(item => item.str.trim() !== '');
   const byLine = new Map<string, TextItem[]>();
   for (const item of usable) {
@@ -121,7 +122,7 @@ export function toRuns(items: TextItem[]): Run[] {
       const gap = current ? item.x - current.right : Infinity;
       // A money amount always starts its own run, so it never sticks to a label.
       const isMoney = MONEY.test(item.str.trim());
-      if (current && gap <= Math.max(item.height, 3) * 1.2 && !isMoney && !MONEY.test(current.text)) {
+      if (current && gap <= Math.max(item.height, 3) * 1.2 && !isMoney && !MONEY.test(current.text) && !startsNew?.test(item.str.trim())) {
         current.text += (gap > 0.5 ? ' ' : '') + item.str;
         current.right = item.x + item.width;
         current.height = Math.max(current.height, item.height);
@@ -136,7 +137,7 @@ export function toRuns(items: TextItem[]): Run[] {
   return runs;
 }
 
-const moneyOf = (text: string): number | null => {
+export const moneyOf = (text: string): number | null => {
   const match = text.trim().match(MONEY);
   if (!match) return null;
   return Number(`${match[1].replace(/,/g, '')}.${match[2]}`);
@@ -177,6 +178,7 @@ export function parseW2(items: TextItem[]): W2Read {
     .map(run => ({ run, match: LABELS.find(([, pattern]) => pattern.test(run.norm)) }))
     .filter((entry): entry is { run: Run; match: (typeof LABELS)[number] } => Boolean(entry.match));
   if (!looksLikeW2 || !labels.some(entry => entry.match[0] === 'wages')) {
+    if (runs.some(run => /1099-?\s?(int|div)/.test(run.norm))) return { ok: false, reason: 'This is a Form 1099, not a W-2. Upload it under Interest and dividends below.' };
     return { ok: false, reason: 'This does not look like a W-2 (no "Wage and Tax Statement" and no box 1). Type the boxes in by hand.' };
   }
 

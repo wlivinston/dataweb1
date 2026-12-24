@@ -242,6 +242,16 @@ rows (`listPayers`), otherwise cents are added first. **Form lines mean differen
 line 1 take all income, 8812 line 18a and the earned income credit take wages. The foreign account question is asked
 on every return, because an account abroad needs Schedule B even with no interest.
 
+**1099 upload** (`lib/tax/f1099Boxes.ts`, `f1099Parse.ts`, `f1099Scan.ts`, `f1099File.ts`): fills the interest and
+dividends cards in the browser; the estimate is withheld until each is ticked **for the selected tax year**. Unlike a
+W-2, most boxes are empty, so **a missed amount must never look like an empty box**: odd formats, differing repeats and
+unclear print are left to be typed, and an amount that matches no box is reported. In a PDF a label counts only with its
+box number, box 4 belongs to the form whose labels are nearest, and a form is read as a grid or as a list, never a mix.
+A picture must have the IRS layout (labels fix where each box lies). The printed "$" is painted out before reading, but
+only when no ink lies where a plain one has none: a digit printed over it was painted out too, and all readings agreed
+on 59.87 for 159.87. Print crossing a box's edge means no empty box on that form is trusted. Boxes that need forms not
+made here (INT 9, 10; DIV 2b, 2c, 2d, 13) block the Form 1040. Changing any of this: re-measure as for W-2 pictures.
+
 **Tips and overtime** (`lib/tax/tipsOvertime.ts`, `tipsOvertimeDrafts.ts`, `TipsOvertime.tsx`): Schedule 1-A Parts II and
 III. **What counts differs by year**: for 2025 the W-2 does not separate them (tips from box 7, box 14 or tip reports;
 overtime by the instructions' fractions, since only the "half" of time and a half counts), while from 2026 only W-2 box 12
