@@ -116,6 +116,13 @@ uploading or a short read, caps rows per query, caches models per dataset versio
 translate DAX to SQL (`docs/server-side-compute-decision.md`); pushdown may only ever
 select rows, never decide a value.
 
+### Every table is locked
+
+Supabase serves every `public` table over REST to anyone with the site's public key; one without row security is open
+to read and change (uploaded datasets were, until 2026-12-24). Follow every `CREATE TABLE` in `backend/` with
+`await lockTable('name')` (`config/rowSecurity.js`), and every one in a `.sql` file with `ALTER TABLE name ENABLE ROW
+LEVEL SECURITY` in the same file. `rowSecurity.test.js` fails otherwise. The server owns the tables, so it needs no policy.
+
 ### Audit trail
 
 `backend/modules/audit`: an **append-only** `audit_events` table (a trigger rejects UPDATE
@@ -229,8 +236,6 @@ boxes the estimate does not use (`others`) are saved too: without them a reopene
 1040. `backend/modules/tax/form1099Boxes.js` repeats the box lists of `f1099Boxes.ts`; `savedForms1099.test.ts` fails if
 they differ. A saved form counts only for the year it was saved for. **Tax documents never fall back to memory** when a
 database is configured (503 `STORAGE_UNAVAILABLE`): a W-2 held by one server process was reported as saved and then gone.
-`tax_documents` has row security on; every new table must (`ENABLE ROW LEVEL SECURITY`), because Supabase serves tables
-without it to anyone with the site's public key. The server owns the tables and is not affected.
 `taxDocuments.durable.test.js` needs `DATABASE_URL` (it works in a schema of its own).
 
 **Form 1040 download** (`lib/tax/form1040.ts`, `formPdf.ts`, `components/Form1040Panel.tsx`): the

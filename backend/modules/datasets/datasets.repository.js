@@ -1,5 +1,6 @@
 const { randomUUID } = require('crypto');
 const { query, withTransaction } = require('../../config/database');
+const { lockTable } = require('../../config/rowSecurity');
 const logger = require('../../config/logger');
 
 /**
@@ -93,6 +94,7 @@ async function initializeDurableStore() {
     )`,
     []
   );
+  await lockTable('analytics_datasets');
 
   await query(
     `CREATE TABLE IF NOT EXISTS analytics_dataset_rows (
@@ -103,6 +105,7 @@ async function initializeDurableStore() {
     )`,
     []
   );
+  await lockTable('analytics_dataset_rows');
 
   await query(
     `CREATE INDEX IF NOT EXISTS idx_analytics_datasets_owner_created

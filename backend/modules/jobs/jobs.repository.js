@@ -1,5 +1,6 @@
 const { randomUUID } = require('crypto');
 const { query } = require('../../config/database');
+const { lockTable } = require('../../config/rowSecurity');
 const logger = require('../../config/logger');
 
 const STORAGE_MODE = String(process.env.JOB_STORAGE_MODE || 'auto')
@@ -88,6 +89,7 @@ async function initializeDurableStore() {
     )`,
     []
   );
+  await lockTable('api_jobs');
 
   await query(
     `CREATE UNIQUE INDEX IF NOT EXISTS idx_api_jobs_idempotency
