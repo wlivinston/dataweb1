@@ -1,6 +1,7 @@
 // The 1099-INT and 1099-DIV cards as typed on the tax page, and their amounts.
 
 import { parseMoney } from '@/lib/money';
+import type { Saved1099, Saved1099Values } from '@/lib/taxDocuments';
 import { BOXES_1099, type Form1099Found } from './f1099Boxes';
 import type { DividendStatement, InterestStatement } from './investmentIncome';
 
@@ -11,13 +12,15 @@ export interface Form1099Draft {
   payer: string;
   /** What was typed, by box. */
   boxes: Record<string, string>;
-  /** Present when the card was filled from a file: it counts only once the user has checked it. */
+  /** Present when the card was filled from a file or the account: it counts only for the year it was checked for. */
   fill?: Fill1099;
+  /** The copy in the user's account, and what it holds. */
+  saved?: { id: string; year: number; content: string };
 }
 
 export interface Fill1099 {
   file: string;
-  source: 'PDF' | 'picture';
+  source: 'PDF' | 'picture' | 'account';
   /** Boxes filled from the file and not edited since. */
   read: string[];
   /** Boxes with something in them that was not read. */
@@ -89,6 +92,52 @@ export function draftFrom(id: number, form: Form1099Found<unknown>, from: { file
     boxes: Object.fromEntries(Object.entries(form.boxes).map(([key, value]) => [key, shown(value)])),
     fill: { ...from, notes: [...from.notes, ...form.notes], read: Object.keys(form.boxes), unread: form.unread, others: form.others, confirmedFor: null },
   };
+}
+
+/** What is kept in the account for a card, or why it cannot be yet. */
+export function toSave(draft: Form1099Draft): { ok: true; form: Saved1099Values } | { ok: false; problem: string } {
+  const { form, boxes } = FORM_1099[draft.kind];
+  const values: Record<string, number> = {};
+  for (const { key, box } of boxes) {
+    const raw = (draft.boxes[key] ?? '').trim();
+    const value = raw === '' ? 0 : parseMoney(raw);
+    if (value === null || value < 0) return { ok: false, problem: `Box ${box} could not be read as an amount. Fix it before saving.` };
+    values[key] = value;
+  }
+  // An amount in one of the other boxes can rule out the Form 1040, so it is kept too.
+  const others = (draft.fill?.others ?? []).map(({ box, value }) => ({ box, value }));
+  if (others.length === 0 && Object.values(values).every(v => v === 0)) return { ok: false, problem: `Fill in this ${form} before saving it.` };
+  return { ok: true, form: { kind: draft.kind, payer: draft.payer.trim(), boxes: values, others } };
+}
+
+/** The same text for the same form, whatever order the boxes are in. */
+export const contentOf = (form: Saved1099Values): string => JSON.stringify([
+  form.kind, form.payer.trim().toLowerCase(),
+  FORM_1099[form.kind].boxes.map(({ key }) => form.boxes[key] ?? 0),
+  form.others.map(o => [o.box, o.value]).sort(([a], [b]) => String(a).localeCompare(String(b))),
+]);
+
+/** A card for a form kept in the account. It was checked before it was saved, for that year only. */
+export function draftFromSaved(id: number, doc: Saved1099): Form1099Draft {
+  const { kind, payer, boxes, others } = doc.form;
+  return {
+    id,
+    kind,
+    payer,
+    boxes: Object.fromEntries(Object.entries(boxes).filter(([, value]) => value !== 0).map(([key, value]) => [key, shown(value)])),
+    fill: {
+      file: '', source: 'account', read: [], unread: [], notes: [], snippets: {}, year: doc.taxYear, confirmedFor: doc.taxYear,
+      others: others.map(o => ({ ...o, effect: BOXES_1099[kind].find(b => b.box === o.box)!.effect! })),
+    },
+    saved: { id: doc.id, year: doc.taxYear, content: contentOf(doc.form) },
+  };
+}
+
+/** Whether the account holds this card as it stands now, for this tax year. */
+export function savedNow(draft: Form1099Draft, year: number): boolean {
+  if (!draft.saved || draft.saved.year !== year) return false;
+  const now = toSave(draft);
+  return now.ok && contentOf(now.form) === draft.saved.content;
 }
 
 /** The same form already on a card: added twice, its income would count twice. */

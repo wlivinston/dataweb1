@@ -17,7 +17,7 @@ import { shownOnW2 } from '@/lib/tax/tipsOvertime'
 import { PAY_NAMES, type W2PayKey } from '@/lib/tax/w2Parse'
 import { answersOf, applySavedPay, emptyTipsOvertimeDraft, fillPay, payOf, payToSave, stillUnread, unusablePay, type TipsOvertimeDraft } from '@/lib/tax/tipsOvertimeDrafts'
 import { emptyEicAnswers } from '@/lib/tax/earnedIncomeCredit'
-import { deleteSavedW2, listSavedW2s, needsTwoFactor, saveW2, type SavedW2, type SavedW2Values } from '@/lib/taxDocuments'
+import { deleteSavedW2, listSavedW2s, needsTwoFactor, saveW2, TaxDocumentsError, type SavedW2, type SavedW2Values } from '@/lib/taxDocuments'
 
 /** What was read from a file into one W-2 card, until the user confirms it. */
 interface PdfFill {
@@ -214,9 +214,12 @@ const TaxEstimator: React.FC = () => {
       const doc = await saveW2(token, year, { ...values, ...extra.pay })
       // Saving changes replaces the earlier copy rather than keeping both.
       const previous = savedAs[draft.id]
-      if (previous) await deleteSavedW2(token, previous.id).catch(() => undefined)
+      let kept = false
+      if (previous) await deleteSavedW2(token, previous.id).catch(error => { kept = !(error instanceof TaxDocumentsError && error.status === 404) })
       setSavedAs(map => ({ ...map, [draft.id]: { id: doc.id, changed: false } }))
-      setSavedMessage({ text: `Saved ${values.employer ?? 'the W-2'} for ${year}, encrypted.`, error: false })
+      setSavedMessage(kept
+        ? { text: `Saved ${values.employer ?? 'the W-2'} for ${year}, but the earlier copy could not be deleted. Delete it from the list so it is not used by mistake.`, error: true }
+        : { text: `Saved ${values.employer ?? 'the W-2'} for ${year}, encrypted.`, error: false })
       await refreshSaved()
     } catch (error) {
       if (needsTwoFactor(error)) setSavedState('needs-2fa')
@@ -410,7 +413,9 @@ const TaxEstimator: React.FC = () => {
                         {doc.w2.owner === 'spouse' ? ' (spouse)' : ''}
                       </span>
                       <span className="flex gap-1 shrink-0">
-                        <Button type="button" size="sm" variant="outline" onClick={() => applySaved(doc)}>Use</Button>
+                        {drafts.some(d => savedAs[d.id]?.id === doc.id)
+                          ? <Button type="button" size="sm" variant="outline" disabled>In use</Button>
+                          : <Button type="button" size="sm" variant="outline" onClick={() => applySaved(doc)}>Use</Button>}
                         <Button type="button" size="sm" variant="ghost" onClick={() => void removeSaved(doc)} aria-label={`Delete saved W-2 ${doc.w2.employer || ''} ${doc.taxYear}`}>
                           <Trash2 className="h-4 w-4" />
                         </Button>
@@ -574,7 +579,17 @@ const TaxEstimator: React.FC = () => {
             amounts={{ tips: estimate.ok ? estimate.detail.tips?.deduction ?? 0 : 0, overtime: estimate.ok ? estimate.detail.overtime?.deduction ?? 0 : 0 }}
           />
 
-          <InvestmentIncome year={year} drafts={forms1099} onChange={setForms1099} />
+          <InvestmentIncome
+            year={year}
+            drafts={forms1099}
+            onChange={setForms1099}
+            token={token}
+            onYear={formYear => {
+              const nothingEntered = forms1099.length === 0 && drafts.every(d => BOXES.every(({ key }) => d[key].trim() === ''))
+              if (nothingEntered && years.includes(formYear)) setYear(formYear)
+              return nothingEntered && years.includes(formYear)
+            }}
+          />
 
           {estimate.ok && estimate.detail.mayQualifyForEic && status !== 'married_separate' && (
             <EarnedIncomeQuestions
@@ -602,6 +617,8 @@ const TaxEstimator: React.FC = () => {
                 <Info className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
                 {w2Unconfirmed
                   ? <>Check the boxes read from your W-2 and tick &quot;I have checked these boxes against my W-2&quot; to see the estimate.</>
+                  : forms1099.every(d => !notChecked(d, year) || d.fill?.source === 'account')
+                  ? <>A 1099 from your account was saved for another tax year. Change the tax year, or see its card under Interest and dividends.</>
                   : <>Check the boxes read from your 1099 under Interest and dividends, and tick that you have, to see the estimate.</>}
               </CardContent>
             </Card>

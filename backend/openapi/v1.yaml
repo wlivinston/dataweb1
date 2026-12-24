@@ -459,6 +459,90 @@ paths:
           description: Two-factor sign-in required
         '404':
           description: Not found
+  /tax/1099s:
+    get:
+      tags: [tax]
+      summary: The signed-in user's saved 1099-INT and 1099-DIV forms, decrypted (two-factor sign-in required)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Saved 1099s
+        '403':
+          description: Two-factor sign-in is not on, or the code was not entered (TWO_FACTOR_REQUIRED)
+        '503':
+          description: The store could not be reached
+    post:
+      tags: [tax]
+      summary: Save a 1099-INT or 1099-DIV, encrypted (two-factor sign-in required)
+      description: >
+        Only the kind, the payer's name, the box amounts and which other boxes hold something are
+        accepted; any other field, and a payer containing a tax number, is refused. The document is
+        stored encrypted, and refused with 503 ENCRYPTION_UNAVAILABLE rather than stored in the clear.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [taxYear, form]
+              properties:
+                taxYear:
+                  type: integer
+                form:
+                  type: object
+                  required: [kind]
+                  properties:
+                    kind: { type: string, enum: [interest, dividends] }
+                    payer: { type: string, maxLength: 200 }
+                    boxes:
+                      type: object
+                      description: >
+                        Interest: interest, treasury, federalWithheld, taxExempt. Dividends: ordinary,
+                        qualified, capitalGain, federalWithheld, exemptInterest.
+                      additionalProperties: { type: number }
+                    others:
+                      type: array
+                      description: Boxes the estimate does not use that hold something
+                      items:
+                        type: object
+                        required: [box, value]
+                        properties:
+                          box: { type: string }
+                          value: { type: number, nullable: true, description: null when it could not be read }
+                  additionalProperties: false
+      responses:
+        '201':
+          description: Saved
+        '400':
+          description: Invalid or unexpected fields
+        '403':
+          description: Two-factor sign-in required
+        '409':
+          description: Document limit reached
+        '503':
+          description: Encryption not configured, or the store could not be reached
+  /tax/1099s/{id}:
+    delete:
+      tags: [tax]
+      summary: Delete one of the user's saved 1099s (two-factor sign-in required)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deleted
+        '403':
+          description: Two-factor sign-in required
+        '404':
+          description: Not found
   /audit/me:
     get:
       tags: [audit]

@@ -223,6 +223,16 @@ clear. Only boxes 1-7, codes TP and TT, the employer's name and number, and the 
 is a 400. Every route needs **two-factor sign-in** (`req.user.aal === 'aal2'`, else 403
 `TWO_FACTOR_REQUIRED`, audited); audit records carry the year, never amounts or employer.
 
+**Saved 1099s** (`/api/v1/tax/1099s`, `hooks/useSaved1099s.ts`, `toSave`/`draftFromSaved` in `investmentDrafts.ts`): the
+same table, encryption and two-factor rule, `kind` `'1099'` (which 1099 it is stays inside the encrypted value). The
+boxes the estimate does not use (`others`) are saved too: without them a reopened form would no longer block a wrong Form
+1040. `backend/modules/tax/form1099Boxes.js` repeats the box lists of `f1099Boxes.ts`; `savedForms1099.test.ts` fails if
+they differ. A saved form counts only for the year it was saved for. **Tax documents never fall back to memory** when a
+database is configured (503 `STORAGE_UNAVAILABLE`): a W-2 held by one server process was reported as saved and then gone.
+`tax_documents` has row security on; every new table must (`ENABLE ROW LEVEL SECURITY`), because Supabase serves tables
+without it to anyone with the site's public key. The server owns the tables and is not affected.
+`taxDocuments.durable.test.js` needs `DATABASE_URL` (it works in a schema of its own).
+
 **Form 1040 download** (`lib/tax/form1040.ts`, `formPdf.ts`, `components/Form1040Panel.tsx`): the
 IRS's own PDFs (`public/forms/<year>`, untouched) filled in the browser with pdf-lib, flattened,
 schedules in attachment order. Amounts come from `estimateFederalTax({ wholeDollars: true })`,
