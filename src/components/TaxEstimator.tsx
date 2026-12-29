@@ -12,6 +12,8 @@ import Form1040Panel from '@/components/Form1040Panel'
 import EarnedIncomeQuestions from '@/components/EarnedIncomeQuestions'
 import InvestmentIncome from '@/components/InvestmentIncome'
 import { hasBlockingBox, notChecked, statementsFrom, unreadable1099Boxes, type Form1099Draft } from '@/lib/tax/investmentDrafts'
+import StockSales from '@/components/StockSales'
+import { capitalFrom, emptyStockSales, unreadableSales } from '@/lib/tax/stockSalesDrafts'
 import TipsOvertime from '@/components/TipsOvertime'
 import { shownOnW2 } from '@/lib/tax/tipsOvertime'
 import { PAY_NAMES, type W2PayKey } from '@/lib/tax/w2Parse'
@@ -64,7 +66,7 @@ const emptyW2 = (id: number, owner: 'taxpayer' | 'spouse' = 'taxpayer'): W2Draft
   ({ id, owner, employer: '', wages: '', federalWithheld: '', socialSecurityWages: '', socialSecurityWithheld: '', medicareWages: '', medicareWithheld: '' })
 
 const money = (amount: number) =>
-  `$${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  `${amount < 0 ? '-' : ''}$${Math.abs(amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 
 const years = Object.keys(FEDERAL_YEARS).map(Number).sort((a, b) => b - a)
 
@@ -85,6 +87,7 @@ const TaxEstimator: React.FC = () => {
   const [drafts, setDrafts] = useState<W2Draft[]>([emptyW2(1)])
   const [nextId, setNextId] = useState(2)
   const [forms1099, setForms1099] = useState<Form1099Draft[]>([])
+  const [stockSales, setStockSales] = useState(emptyStockSales)
   const [tipsOvertime, setTipsOvertime] = useState(emptyTipsOvertimeDraft)
   const [pdfFills, setPdfFills] = useState<Record<number, PdfFill>>({})
   const [uploadMessage, setUploadMessage] = useState<{ tone: 'error' | 'info'; text: string } | null>(null)
@@ -125,8 +128,8 @@ const TaxEstimator: React.FC = () => {
         if (raw.trim() !== '' && parseMoney(raw) === null) bad.push(`W-2 #${index + 1} box ${box}`)
       }
     })
-    return [...bad, ...unreadable1099Boxes(forms1099), ...unusablePay(tipsOvertime, drafts.map(d => d.id), year)]
-  }, [drafts, forms1099, tipsOvertime, year])
+    return [...bad, ...unreadable1099Boxes(forms1099), ...unreadableSales(stockSales), ...unusablePay(tipsOvertime, drafts.map(d => d.id), year)]
+  }, [drafts, forms1099, stockSales, tipsOvertime, year])
 
   const input = useMemo<TaxInput>(() => {
     const w2s: W2[] = drafts
@@ -156,10 +159,11 @@ const TaxEstimator: React.FC = () => {
       canBeClaimedAsDependent: dependent,
       w2s,
       ...statementsFrom(forms1099),
+      capital: capitalFrom(stockSales),
       eic,
       tipsOvertime: answersOf(tipsOvertime),
     }
-  }, [eic, tipsOvertime, drafts, forms1099, joint, year, status, you, spouse, children, others, dependent])
+  }, [eic, tipsOvertime, drafts, forms1099, stockSales, joint, year, status, you, spouse, children, others, dependent])
 
   const estimate = useMemo(() => estimateFederalTax(input), [input])
 
@@ -334,7 +338,7 @@ const TaxEstimator: React.FC = () => {
       <div>
         <h1 className="text-2xl sm:text-3xl font-bold text-gray-900">Federal tax estimate</h1>
         <p className="mt-1 text-gray-600">
-          Enter the numbers from your W-2s, and any interest and dividends, to estimate your federal income tax refund or balance due.
+          Enter the numbers from your W-2s, and any interest, dividends and stock sales, to estimate your federal income tax refund or balance due.
         </p>
         <p className="mt-2 flex items-center gap-2 text-sm text-gray-500">
           <Lock className="h-4 w-4" aria-hidden="true" />
@@ -585,11 +589,13 @@ const TaxEstimator: React.FC = () => {
             onChange={setForms1099}
             token={token}
             onYear={formYear => {
-              const nothingEntered = forms1099.length === 0 && drafts.every(d => BOXES.every(({ key }) => d[key].trim() === ''))
+              const nothingEntered = forms1099.length === 0 && stockSales.sales.length === 0 && drafts.every(d => BOXES.every(({ key }) => d[key].trim() === ''))
               if (nothingEntered && years.includes(formYear)) setYear(formYear)
               return nothingEntered && years.includes(formYear)
             }}
           />
+
+          <StockSales year={year} draft={stockSales} onChange={setStockSales} />
 
           {estimate.ok && estimate.detail.mayQualifyForEic && status !== 'married_separate' && (
             <EarnedIncomeQuestions

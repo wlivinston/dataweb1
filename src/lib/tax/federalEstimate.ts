@@ -1,8 +1,9 @@
-// A federal income tax estimate from W-2s, interest and dividends, laid out
-// the way Form 1040 does it.
+// A federal income tax estimate from W-2s, interest, dividends and stock
+// sales, laid out the way Form 1040 does it.
 //
 // Scope, deliberately narrow: wages from W-2s, interest and dividends from
-// 1099-INT and 1099-DIV (investmentIncome.ts), the standard deduction (with
+// 1099-INT and 1099-DIV (investmentIncome.ts), sales of stocks and funds
+// (stockSales.ts), the standard deduction (with
 // the 65+/blind additions), the 2025-2028 senior, tips and overtime deductions
 // (tipsOvertime.ts), the ordinary
 // brackets, the child tax credit and credit for other dependents (Schedule
@@ -30,6 +31,10 @@ import {
   type DividendStatement, type InterestStatement,
 } from './investmentIncome';
 import { claimLines, decideOvertime, decideTips, shownOnW2, type ClaimDecision, type ClaimLines, type TipsOvertimeAnswers } from './tipsOvertime';
+import {
+  carryoverToNextYear, needsScheduleD, salesRefusal, scheduleD, termDoubts,
+  type CapitalInput, type ScheduleD,
+} from './stockSales';
 import { decideEic, eicForIncome, type EicAnswers, type EicDecision } from './earnedIncomeCredit';
 
 export interface W2 {
@@ -70,6 +75,8 @@ export interface TaxInput {
   w2s: W2[];
   interest?: InterestStatement[];
   dividends?: DividendStatement[];
+  /** Sales of stocks and funds, and losses carried over from last year. */
+  capital?: CapitalInput;
   /** Answers for the earned income credit; left out until they settle it. */
   eic?: EicAnswers;
   /** Answers for the tips and overtime deductions; left out until they settle them. */
@@ -94,7 +101,13 @@ export interface EstimateDetail {
   interest: number;
   qualifiedDividends: number;
   dividends: number;
+  /** Line 7a. Negative for a loss. */
   capitalGains: number;
+  /** Schedule D in CENTS, when one is filed, and the losses left for next year in dollars. */
+  scheduleD: ScheduleD | null;
+  carryover: { short: number; long: number };
+  /** Interest, dividends and any capital gain (a loss does not reduce it). */
+  investmentIncome: number;
   agi: number;
   /** Tax withheld on 1099s (line 25b). */
   withheldOn1099s: number;
@@ -234,7 +247,7 @@ export function incomeTaxCents(taxableCents: number, brackets: Brackets): { taxC
 }
 
 const NOT_INCLUDED = [
-  'Income other than W-2 wages, interest and dividends: sales of stock or property, self-employment or other 1099 income, unemployment, retirement distributions, Social Security benefits',
+  'Income other than W-2 wages, interest, dividends and the stock sales you enter: sales of a home, crypto or other property, self-employment or other 1099 income, unemployment, retirement distributions, Social Security benefits',
   'Savings from other 1099 boxes: the foreign tax credit, the deduction for section 199A dividends, early withdrawal penalties and bond premium',
   'Adjustments and itemized deductions: IRA, HSA, student loan interest; mortgage interest, state and local taxes, charity',
   'The 2025-2028 deduction for car loan interest, and tips or overtime paid on a 1099',
@@ -287,6 +300,8 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   if (tooQualified) {
     return { ok: false, refusal: `${tooQualified.payer || 'A 1099-DIV'}: qualified dividends (box 1b) are part of ordinary dividends (box 1a), so they cannot be more. Check both boxes.` };
   }
+  const salesProblem = input.capital && salesRefusal(input.capital, input.year);
+  if (salesProblem) return { ok: false, refusal: salesProblem };
   if (![input.qualifyingChildren, input.otherDependents].every(n => Number.isInteger(n) && n >= 0)) {
     return { ok: false, refusal: 'The numbers of children and other dependents must be whole numbers.' };
   }
@@ -305,10 +320,13 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   const interestCents = total(interestForms, f => f.interest + f.treasury, true);
   const dividendCents = total(dividendForms, f => f.ordinary, true);
   const qualifiedCents = Math.min(dividendCents, total(dividendForms, f => f.qualified));
-  const capitalGainCents = total(dividendForms, f => f.capitalGain);
+  const distributionCents = total(dividendForms, f => f.capitalGain);
+  const capital = scheduleD(input.capital, distributionCents, input.filingStatus, round);
+  const filesScheduleD = needsScheduleD(input.capital);
+  const capitalCents = capital.line7a;
   const taxExemptCents = round([...interestForms.map(f => f.taxExempt), ...dividendForms.map(f => f.exemptInterest)].reduce((all, n) => all + cents(n), 0));
-  const withheld1099Cents = round([...interestForms, ...dividendForms].reduce((all, f) => all + cents(f.federalWithheld), 0));
-  const investmentCents = interestCents + dividendCents + capitalGainCents;
+  const withheld1099Cents = round([...interestForms, ...dividendForms, ...(input.capital?.sales ?? [])].reduce((all, f) => all + cents(f.federalWithheld), 0));
+  const investmentCents = interestCents + dividendCents + Math.max(0, capitalCents);
   if (taxExemptCents > 0) lines.push({ form: '1040 line 2a', label: 'Tax-exempt interest (not taxed)', amount: dollars(taxExemptCents), kind: 'income', how: 'Reported, but not added to your income.' });
   if (interestCents > 0) lines.push({ form: '1040 line 2b', label: 'Taxable interest', amount: dollars(interestCents), kind: 'income', how: '1099-INT boxes 1 and 3.' });
   if (dividendCents > 0) {
@@ -317,11 +335,24 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       how: `1099-DIV box 1a.${qualifiedCents > 0 ? ` $${dollars(qualifiedCents).toLocaleString()} of it is qualified (line 3a) and taxed at a lower rate.` : ''}`,
     });
   }
-  if (capitalGainCents > 0) lines.push({ form: '1040 line 7a', label: 'Capital gain distributions', amount: dollars(capitalGainCents), kind: 'income', how: '1099-DIV box 2a, taxed at a lower rate.' });
-  const agiCents = wagesCents + investmentCents;
+  if (filesScheduleD) {
+    const usd = (c: number) => `${c < 0 ? 'a loss of ' : ''}$${dollars(Math.abs(c)).toLocaleString()}`;
+    const parts = [
+      `Held a year or less: ${usd(capital.short)}; longer: ${usd(capital.long)}`,
+      ...(capital.distributions > 0 ? [`including $${dollars(capital.distributions).toLocaleString()} of capital gain distributions`] : []),
+      ...(capital.carriedShort + capital.carriedLong > 0 ? [`after $${dollars(capital.carriedShort + capital.carriedLong).toLocaleString()} of losses from last year`] : []),
+    ].join(', ');
+    lines.push({
+      form: '1040 line 7a', label: capitalCents < 0 ? 'Capital loss' : 'Capital gain', amount: dollars(capitalCents), kind: 'income',
+      how: `${parts}.${capital.net < capitalCents ? ` Only $${dollars(-capitalCents).toLocaleString()} of a loss can be used in one year.` : ''} (Schedule D)`,
+    });
+  } else if (capitalCents > 0) {
+    lines.push({ form: '1040 line 7a', label: 'Capital gain distributions', amount: dollars(capitalCents), kind: 'income', how: '1099-DIV box 2a, taxed at a lower rate.' });
+  }
+  const agiCents = wagesCents + interestCents + dividendCents + capitalCents;
   lines.push({
     form: '1040 line 11a', label: 'Adjusted gross income', amount: dollars(agiCents), kind: 'subtotal',
-    how: investmentCents > 0 ? 'Wages, taxable interest, ordinary dividends and capital gain distributions.' : 'Wages only; no other income or adjustments are included.',
+    how: filesScheduleD ? 'Wages, taxable interest, ordinary dividends, and capital gain or loss.' : investmentCents > 0 ? 'Wages, taxable interest, ordinary dividends and capital gain distributions.' : 'Wages only; no other income or adjustments are included.',
   });
 
   // --- Deductions ---------------------------------------------------------
@@ -404,7 +435,14 @@ export function estimateFederalTax(input: TaxInput): Estimate {
     thousands: worked.thousands, reduction: dollars(worked.reduction), deduction: dollars(worked.deduction),
   };
 
-  const taxableCents = Math.max(0, agiCents - standardCents - seniorCents - tipsAndOvertimeCents);
+  const afterDeductions = agiCents - standardCents - seniorCents - tipsAndOvertimeCents;
+  const taxableCents = Math.max(0, afterDeductions);
+  const carryover = carryoverToNextYear(capital, afterDeductions);
+  if (carryover.short + carryover.long > 0) {
+    const left = [['short-term', carryover.short], ['long-term', carryover.long]] as const;
+    notes.push(`Losses to carry over to ${input.year + 1}: ${left.filter(([, amount]) => amount > 0).map(([term, amount]) => `$${dollars(amount).toLocaleString()} ${term}`).join(' and ')}. Keep this figure for next year's return.`);
+  }
+  notes.push(...termDoubts(input.capital?.sales ?? []));
   lines.push({ form: '1040 line 15', label: 'Taxable income', amount: dollars(taxableCents), kind: 'subtotal' });
 
   // --- Tax ----------------------------------------------------------------
@@ -412,16 +450,16 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   const plain = incomeTaxCents(taxableCents, brackets);
   let taxCents = round(plain.taxCents);
   let taxHow = plain.how;
-  const preferredCents = qualifiedCents + capitalGainCents;
+  const preferredCents = qualifiedCents + capital.preferred;
   if (preferredCents > 0 && taxableCents > 0) {
     const split = preferredTaxCents(taxableCents, preferredCents, table, input.filingStatus, c => incomeTaxCents(c, brackets).taxCents, round);
     taxCents = split.tax;
     const at = [['0%', split.zeroRate], ['15%', split.fifteenRate], ['20%', split.twentyRate]] as const;
-    taxHow = `Qualified dividends and capital gain are taxed separately: ${at.filter(([, c]) => c > 0).map(([rate, c]) => `$${dollars(c).toLocaleString()} at ${rate}`).join(', ')}; the rest at the ordinary rates (Qualified Dividends and Capital Gain Tax Worksheet).`;
+    taxHow = `Qualified dividends and long-term capital gain are taxed separately: ${at.filter(([, c]) => c > 0).map(([rate, c]) => `$${dollars(c).toLocaleString()} at ${rate}`).join(', ')}; the rest at the ordinary rates (Qualified Dividends and Capital Gain Tax Worksheet).`;
   }
   const minimumTax = minimumTaxCents({ agi: agiCents, tipsAndOvertime: tipsAndOvertimeCents, taxable: taxableCents, preferred: preferredCents, regularTax: taxCents, table, status: input.filingStatus });
   if (roundToDollarCents(minimumTax) > 0) {
-    return { ok: false, refusal: 'With this much dividend income you would owe the alternative minimum tax (Form 6251), which is not worked out here. Use a tax professional or full tax software for this return.' };
+    return { ok: false, refusal: 'With this much investment income you would owe the alternative minimum tax (Form 6251), which is not worked out here. Use a tax professional or full tax software for this return.' };
   }
   lines.push({ form: '1040 line 16', label: 'Income tax', amount: dollars(taxCents), kind: 'tax', how: taxHow });
 
@@ -550,7 +588,7 @@ export function estimateFederalTax(input: TaxInput): Estimate {
   // --- Net investment income tax (Form 8960) ------------------------------
   const investmentThreshold = NET_INVESTMENT_THRESHOLD[input.filingStatus];
   const overInvestmentCents = Math.max(0, agiCents - cents(investmentThreshold));
-  const netInvestmentTaxCents = round(Math.round(Math.min(investmentCents, overInvestmentCents) * NET_INVESTMENT_RATE));
+  const netInvestmentTaxCents = round(Math.round(Math.max(0, Math.min(interestCents + dividendCents + capitalCents, overInvestmentCents)) * NET_INVESTMENT_RATE));
   if (netInvestmentTaxCents > 0) {
     lines.push({
       form: input.year >= 2026 ? 'Schedule 2 line 6' : 'Schedule 2 line 12',
@@ -634,7 +672,10 @@ export function estimateFederalTax(input: TaxInput): Estimate {
       interest: dollars(interestCents),
       qualifiedDividends: dollars(qualifiedCents),
       dividends: dollars(dividendCents),
-      capitalGains: dollars(capitalGainCents),
+      capitalGains: dollars(capitalCents),
+      scheduleD: filesScheduleD ? capital : null,
+      carryover: { short: dollars(carryover.short), long: dollars(carryover.long) },
+      investmentIncome: dollars(investmentCents),
       agi: dollars(agiCents),
       withheldOn1099s: dollars(withheld1099Cents),
       netInvestmentThreshold: investmentThreshold,

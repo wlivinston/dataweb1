@@ -263,6 +263,18 @@ rows (`listPayers`), otherwise cents are added first. **Form lines mean differen
 line 1 take all income, 8812 line 18a and the earned income credit take wages. The foreign account question is asked
 on every return, because an account abroad needs Schedule B even with no interest.
 
+**Stock sales** (`lib/tax/stockSales.ts`, `stockSalesDrafts.ts`, `StockSales.tsx`): typed from Form 1099-B, one sale or a
+broker's category total. `scheduleD()` is the only calculation: the estimate uses it and the forms print it from
+`detail.scheduleD` (**cents**, unlike the rest of `detail`). Cost reported and nothing to correct goes on lines 1a/8a;
+everything else is a Form 8949 row (rows rounded, then added), a page per box, eleven sales to a page, unused pages left
+out. An empty cost is refused, never $0. Sales with their own rules (`SPECIAL_KINDS`) and wash sales the broker does not
+show are refused; dates that contradict the chosen term are only noted. Only the long-term gain left after short-term
+losses gets the lower rates. A loss is limited to 3,000 (1,500 separate) and makes lines negative (`MAY_BE_NEGATIVE` in
+`formPdf.ts`; lines 6, 14 and 21 have printed parentheses). A loss lowers the 3.8% tax but not the earned income credit's
+investment limit. The carryover uses income less deductions **before** it is held at zero. 2026 Form 8949 is refused until
+the IRS publishes it in final form (Schedule D 2026 is final). `taxStockSales.test.ts` holds Schedule D and the carryover
+worksheet copied out line by line: keep that copy independent.
+
 **1099 upload** (`lib/tax/f1099Boxes.ts`, `f1099Parse.ts`, `f1099Scan.ts`, `f1099File.ts`): fills the interest and
 dividends cards in the browser; the estimate is withheld until each is ticked **for the selected tax year**. Unlike a
 W-2, most boxes are empty, so **a missed amount must never look like an empty box**: odd formats, differing repeats and
