@@ -1,7 +1,7 @@
 const { randomUUID } = require('crypto');
 const { query, withTransaction } = require('../../config/database');
 const { lockTable } = require('../../config/rowSecurity');
-const logger = require('../../config/logger');
+const { durableStore } = require('../../config/durableStore');
 
 /**
  * Durable storage for uploaded datasets.
@@ -21,9 +21,10 @@ const logger = require('../../config/logger');
  * foreclose that without a rewrite and a re-import of every stored dataset.
  * The cost is paid now, in write volume, so the choice stays open.
  *
- * Follows the storage contract of modules/jobs: durable when DATABASE_URL is
- * set, in-memory otherwise, and never fatal at import time. A developer with
- * no Postgres gets a working API rather than a boot failure.
+ * Durable when DATABASE_URL is set, in-memory otherwise, and never fatal at
+ * import time: a developer with no Postgres gets a working API rather than a
+ * boot failure. A database that is set but cannot be reached is a refusal,
+ * never a reason to use memory (config/durableStore.js).
  */
 
 const STORAGE_MODE = String(process.env.DATASET_STORAGE_MODE || 'auto')
@@ -39,11 +40,6 @@ const INSERT_CHUNK_ROWS = 500;
 
 const memoryDatasets = new Map();
 const memoryRows = new Map();
-
-let initialized = false;
-let durableEnabled = false;
-let initializationPromise = null;
-let initWarningEmitted = false;
 
 const trimString = (value) => String(value || '').trim();
 
@@ -69,13 +65,6 @@ function mapDbRowToDataset(row) {
     createdAt: normalizeTimestamp(row.created_at),
     updatedAt: normalizeTimestamp(row.updated_at),
   };
-}
-
-function shouldTryDurableStore() {
-  if (STORAGE_MODE === 'memory') return false;
-  const hasDatabaseUrl = Boolean(trimString(process.env.DATABASE_URL));
-  if (STORAGE_MODE === 'database') return true;
-  return hasDatabaseUrl;
 }
 
 async function initializeDurableStore() {
@@ -114,53 +103,13 @@ async function initializeDurableStore() {
   );
 }
 
-async function ensureReady() {
-  if (initialized) return;
-  if (initializationPromise) {
-    await initializationPromise;
-    return;
-  }
-
-  initializationPromise = (async () => {
-    if (!shouldTryDurableStore()) {
-      durableEnabled = false;
-      initialized = true;
-      return;
-    }
-
-    try {
-      await initializeDurableStore();
-      durableEnabled = true;
-      initialized = true;
-      logger.info('using durable database-backed dataset storage');
-    } catch (error) {
-      durableEnabled = false;
-      initialized = true;
-      if (!initWarningEmitted) {
-        initWarningEmitted = true;
-        logger.warn(
-          { err: error?.message || error },
-          'durable dataset storage unavailable, falling back to in-memory'
-        );
-      }
-      if (STORAGE_MODE === 'database') {
-        const strictError = new Error(
-          `DATASET_STORAGE_MODE=database but durable storage initialization failed: ${
-            error?.message || 'unknown error'
-          }`
-        );
-        strictError.code = 'DATASET_STORAGE_INIT_FAILED';
-        throw strictError;
-      }
-    }
-  })();
-
-  try {
-    await initializationPromise;
-  } finally {
-    initializationPromise = null;
-  }
-}
+const store = durableStore({
+  name: 'datasets',
+  mode: STORAGE_MODE,
+  initialize: initializeDurableStore,
+  unavailable: 'Saved datasets could not be reached just now. Nothing was changed. Try again in a moment.',
+});
+const inMemory = async () => (await store.ready()) === 'memory';
 
 // ============================================================
 // In-memory implementation
@@ -205,7 +154,7 @@ function memoryDeleteDataset(datasetId, ownerId) {
  * the memory ceiling exactly where it was, just on a different machine.
  */
 async function createDataset({ ownerId, name, sourceName, columns }) {
-  await ensureReady();
+  const memoryOnly = await inMemory();
 
   const id = randomUUID();
   const nowIso = new Date().toISOString();
@@ -222,7 +171,7 @@ async function createDataset({ ownerId, name, sourceName, columns }) {
     updatedAt: nowIso,
   };
 
-  if (!durableEnabled) {
+  if (memoryOnly) {
     return memoryCreateDataset(dataset, []);
   }
 
@@ -245,11 +194,11 @@ async function createDataset({ ownerId, name, sourceName, columns }) {
  * client that times out and retries gets the same dataset, not a doubled one.
  */
 async function appendRows(datasetId, startIndex, rows) {
-  await ensureReady();
+  const memoryOnly = await inMemory();
 
   const addedBytes = Buffer.byteLength(JSON.stringify(rows), 'utf8');
 
-  if (!durableEnabled) {
+  if (memoryOnly) {
     const existing = memoryRows.get(datasetId) || [];
     rows.forEach((row, offset) => {
       existing[startIndex + offset] = row;
@@ -296,8 +245,7 @@ async function appendRows(datasetId, startIndex, rows) {
 
 /** How many rows are actually stored. The number the client claims is checked against this. */
 async function countRows(datasetId) {
-  await ensureReady();
-  if (!durableEnabled) {
+  if (await inMemory()) {
     const rows = memoryRows.get(datasetId) || [];
     // A sparse array from an out-of-order batch must not count its holes.
     return rows.reduce((total, row) => (row === undefined ? total : total + 1), 0);
@@ -312,8 +260,7 @@ async function countRows(datasetId) {
 
 /** Mark a dataset readable, recording the row count that was verified. */
 async function markReady(datasetId, rowCount) {
-  await ensureReady();
-  if (!durableEnabled) {
+  if (await inMemory()) {
     const header = memoryDatasets.get(datasetId);
     if (!header) return null;
     header.status = 'ready';
@@ -334,8 +281,7 @@ async function markReady(datasetId, rowCount) {
 }
 
 async function listDatasets(ownerId) {
-  await ensureReady();
-  if (!durableEnabled) return memoryListDatasets(ownerId);
+  if (await inMemory()) return memoryListDatasets(ownerId);
 
   const result = await query(
     `SELECT id, owner_id, name, source_name, status, row_count, columns_json, byte_size,
@@ -349,8 +295,7 @@ async function listDatasets(ownerId) {
 }
 
 async function getDataset(datasetId, ownerId) {
-  await ensureReady();
-  if (!durableEnabled) {
+  if (await inMemory()) {
     const entry = memoryDatasets.get(datasetId);
     return entry && entry.ownerId === ownerId ? entry : null;
   }
@@ -373,8 +318,7 @@ async function getDataset(datasetId, ownerId) {
  * the engine's own row cap was fixed for.
  */
 async function getDatasetRows(datasetId, { offset = 0, limit = 1000 } = {}) {
-  await ensureReady();
-  if (!durableEnabled) return memoryGetRows(datasetId, offset, limit);
+  if (await inMemory()) return memoryGetRows(datasetId, offset, limit);
 
   const result = await query(
     `SELECT data FROM analytics_dataset_rows
@@ -387,8 +331,7 @@ async function getDatasetRows(datasetId, { offset = 0, limit = 1000 } = {}) {
 }
 
 async function deleteDataset(datasetId, ownerId) {
-  await ensureReady();
-  if (!durableEnabled) return memoryDeleteDataset(datasetId, ownerId);
+  if (await inMemory()) return memoryDeleteDataset(datasetId, ownerId);
 
   const result = await query(
     `DELETE FROM analytics_datasets WHERE id = $1 AND owner_id = $2`,
@@ -399,8 +342,7 @@ async function deleteDataset(datasetId, ownerId) {
 
 /** Test seam: which backing store is live, once initialisation has run. */
 async function storageMode() {
-  await ensureReady();
-  return durableEnabled ? 'database' : 'memory';
+  return store.ready();
 }
 
 /** Test seam: drop in-memory state between tests. Never touches Postgres. */

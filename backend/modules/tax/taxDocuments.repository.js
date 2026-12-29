@@ -1,8 +1,7 @@
 const { randomUUID } = require('crypto');
 const { query } = require('../../config/database');
 const { lockTable } = require('../../config/rowSecurity');
-const logger = require('../../config/logger');
-const { ApiError } = require('../common/apiError');
+const { durableStore } = require('../../config/durableStore');
 
 /**
  * Stored tax documents (W-2s and 1099s).
@@ -13,9 +12,7 @@ const { ApiError } = require('../common/apiError');
  * can be listed by year. Which 1099 it is stays inside the encrypted value.
  *
  * Durable when DATABASE_URL is set, in-memory otherwise (and in tests), never
- * fatal at import time. With a database configured there is NO falling back to
- * memory: a W-2 kept only by one server process would be reported as saved and
- * then be gone. The request is refused, and the next one tries again.
+ * fatal at import time (config/durableStore.js).
  */
 
 const KINDS = ['w2', '1099'];
@@ -23,62 +20,44 @@ const KINDS = ['w2', '1099'];
 const STORAGE_MODE = String(process.env.TAX_STORAGE_MODE || process.env.DATASET_STORAGE_MODE || 'auto').trim().toLowerCase();
 
 const memory = new Map();
-let initialized = false;
-let durableEnabled = false;
-let initializationPromise = null;
 
-const shouldTryDurableStore = () => {
-  if (STORAGE_MODE === 'memory') return false;
-  if (STORAGE_MODE === 'database') return true;
-  return Boolean(String(process.env.DATABASE_URL || '').trim());
-};
-
-async function ensureReady() {
-  if (initialized) return;
-  initializationPromise ??= (async () => {
-    if (!shouldTryDurableStore()) {
-      initialized = true;
-      return;
-    }
+async function initializeDurableStore() {
+  await query(
+    `CREATE TABLE IF NOT EXISTS tax_documents (
+      id UUID PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      kind TEXT NOT NULL CONSTRAINT tax_documents_kind_check CHECK (kind IN ('w2', '1099')),
+      tax_year INTEGER NOT NULL,
+      payload TEXT NOT NULL CHECK (payload LIKE 'enc:v1:%'),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`,
+    []
+  );
+  await lockTable('tax_documents');
+  await query(`CREATE INDEX IF NOT EXISTS idx_tax_documents_owner ON tax_documents (owner_id, tax_year, created_at)`, []);
+  const [state] = (await query(
+    `SELECT COALESCE((SELECT pg_get_constraintdef(k.oid) FROM pg_constraint k
+                      WHERE k.conrelid = 'tax_documents'::regclass AND k.conname = 'tax_documents_kind_check'), '') AS kinds`,
+    []
+  )).rows;
+  // A table made when only W-2s were kept refuses any other kind.
+  if (!KINDS.every(kind => state.kinds.includes(`'${kind}'`))) {
     await query(
-      `CREATE TABLE IF NOT EXISTS tax_documents (
-        id UUID PRIMARY KEY,
-        owner_id TEXT NOT NULL,
-        kind TEXT NOT NULL CONSTRAINT tax_documents_kind_check CHECK (kind IN ('w2', '1099')),
-        tax_year INTEGER NOT NULL,
-        payload TEXT NOT NULL CHECK (payload LIKE 'enc:v1:%'),
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )`,
+      `ALTER TABLE tax_documents
+         DROP CONSTRAINT IF EXISTS tax_documents_kind_check,
+         ADD CONSTRAINT tax_documents_kind_check CHECK (kind IN ('w2', '1099'))`,
       []
     );
-    await lockTable('tax_documents');
-    await query(`CREATE INDEX IF NOT EXISTS idx_tax_documents_owner ON tax_documents (owner_id, tax_year, created_at)`, []);
-    const [state] = (await query(
-      `SELECT COALESCE((SELECT pg_get_constraintdef(k.oid) FROM pg_constraint k
-                        WHERE k.conrelid = 'tax_documents'::regclass AND k.conname = 'tax_documents_kind_check'), '') AS kinds`,
-      []
-    )).rows;
-    // A table made when only W-2s were kept refuses any other kind.
-    if (!KINDS.every(kind => state.kinds.includes(`'${kind}'`))) {
-      await query(
-        `ALTER TABLE tax_documents
-           DROP CONSTRAINT IF EXISTS tax_documents_kind_check,
-           ADD CONSTRAINT tax_documents_kind_check CHECK (kind IN ('w2', '1099'))`,
-        []
-      );
-    }
-    durableEnabled = true;
-    logger.info('using durable database-backed tax document storage');
-    initialized = true;
-  })();
-  try {
-    await initializationPromise;
-  } catch (error) {
-    initializationPromise = null;
-    logger.error({ err: error?.message || error }, 'tax document storage unavailable');
-    throw new ApiError(503, 'STORAGE_UNAVAILABLE', 'Your tax documents could not be reached just now. Nothing was changed. Try again in a moment.');
   }
 }
+
+const store = durableStore({
+  name: 'tax documents',
+  mode: STORAGE_MODE,
+  initialize: initializeDurableStore,
+  unavailable: 'Your tax documents could not be reached just now. Nothing was changed. Try again in a moment.',
+});
+const inMemory = async () => (await store.ready()) === 'memory';
 
 const toDocument = (row) => ({
   id: row.id,
@@ -90,9 +69,8 @@ const toDocument = (row) => ({
 });
 
 async function create({ ownerId, kind, taxYear, payload }) {
-  await ensureReady();
   const row = { id: randomUUID(), owner_id: ownerId, kind, tax_year: taxYear, payload, created_at: new Date() };
-  if (!durableEnabled) {
+  if (await inMemory()) {
     memory.set(row.id, row);
     return toDocument(row);
   }
@@ -106,8 +84,7 @@ async function create({ ownerId, kind, taxYear, payload }) {
 
 /** The owner's documents of one kind. */
 async function listForOwner(ownerId, kind) {
-  await ensureReady();
-  if (!durableEnabled) {
+  if (await inMemory()) {
     return [...memory.values()]
       .filter(row => row.owner_id === ownerId && row.kind === kind)
       .sort((a, b) => a.tax_year - b.tax_year || a.created_at - b.created_at)
@@ -123,15 +100,13 @@ async function listForOwner(ownerId, kind) {
 
 /** How many documents of every kind the owner keeps. */
 async function countForOwner(ownerId) {
-  await ensureReady();
-  if (!durableEnabled) return [...memory.values()].filter(row => row.owner_id === ownerId).length;
+  if (await inMemory()) return [...memory.values()].filter(row => row.owner_id === ownerId).length;
   return (await query(`SELECT COUNT(*)::int AS count FROM tax_documents WHERE owner_id = $1`, [ownerId])).rows[0].count;
 }
 
 /** Deletes only the owner's own document of that kind; false when there is none. */
 async function remove(id, ownerId, kind) {
-  await ensureReady();
-  if (!durableEnabled) {
+  if (await inMemory()) {
     const row = memory.get(id);
     if (!row || row.owner_id !== ownerId || row.kind !== kind) return false;
     memory.delete(id);
@@ -143,8 +118,7 @@ async function remove(id, ownerId, kind) {
 
 /** The raw stored rows, for tests that check nothing is stored in the clear. */
 async function __rawRows() {
-  await ensureReady();
-  if (!durableEnabled) return [...memory.values()];
+  if (await inMemory()) return [...memory.values()];
   return (await query(`SELECT * FROM tax_documents`, [])).rows;
 }
 

@@ -1,6 +1,6 @@
 const { query } = require('../../config/database');
 const { lockTable } = require('../../config/rowSecurity');
-const logger = require('../../config/logger');
+const { durableStore } = require('../../config/durableStore');
 
 /**
  * Durable storage for the audit trail.
@@ -10,25 +10,17 @@ const logger = require('../../config/logger');
  * application credential can quietly rewrite who did what. Rows are only ever
  * inserted and read.
  *
- * Falls back to memory, like the dataset store, when no database is
- * configured (DATASET_STORAGE_MODE=memory or no DATABASE_URL) - for tests and
- * local runs. The memory store is append-only too: there is no API to change
+ * Kept in memory only when no database is configured
+ * (DATASET_STORAGE_MODE=memory or no DATABASE_URL) - for tests and local
+ * runs. When one is configured and cannot be reached, append() throws: the
+ * service logs the lost event, and the next event tries the database again. The memory store is append-only too: there is no API to change
  * or remove an event.
  */
 
 const STORAGE_MODE = String(process.env.AUDIT_STORAGE_MODE || process.env.DATASET_STORAGE_MODE || 'auto').toLowerCase();
 
-let initialized = false;
-let initializationPromise = null;
-let durableEnabled = false;
 const memoryEvents = [];
 let memorySequence = 0;
-
-function shouldTryDurableStore() {
-  if (STORAGE_MODE === 'memory') return false;
-  if (STORAGE_MODE === 'database') return true;
-  return Boolean(String(process.env.DATABASE_URL || '').trim());
-}
 
 async function initializeDurableStore() {
   await query(
@@ -78,29 +70,13 @@ async function initializeDurableStore() {
   );
 }
 
-async function ensureReady() {
-  if (initialized) return;
-  if (!initializationPromise) {
-    initializationPromise = (async () => {
-      if (!shouldTryDurableStore()) {
-        durableEnabled = false;
-        initialized = true;
-        return;
-      }
-      try {
-        await initializeDurableStore();
-        durableEnabled = true;
-        logger.info('using durable database-backed audit storage');
-      } catch (error) {
-        // Without the table there is no durable trail; say so loudly.
-        logger.error({ err: error.message }, 'audit store unavailable, falling back to memory');
-        durableEnabled = false;
-      }
-      initialized = true;
-    })();
-  }
-  await initializationPromise;
-}
+const store = durableStore({
+  name: 'audit',
+  mode: STORAGE_MODE,
+  initialize: initializeDurableStore,
+  unavailable: 'The activity log could not be reached just now. Try again in a moment.',
+});
+const inMemory = async () => (await store.ready()) === 'memory';
 
 const toEvent = (row) => ({
   id: String(row.id),
@@ -114,8 +90,7 @@ const toEvent = (row) => ({
 });
 
 async function append(event) {
-  await ensureReady();
-  if (!durableEnabled) {
+  if (await inMemory()) {
     memorySequence += 1;
     const stored = Object.freeze({
       id: String(memorySequence),
@@ -146,8 +121,7 @@ async function append(event) {
 
 /** The newest events for one actor - a user only ever reads their own trail. */
 async function listForActor(actorId, limit = 100) {
-  await ensureReady();
-  if (!durableEnabled) {
+  if (await inMemory()) {
     return memoryEvents
       .filter((event) => event.actorId === actorId)
       .slice(-limit)
@@ -164,8 +138,7 @@ async function listForActor(actorId, limit = 100) {
 }
 
 async function storageMode() {
-  await ensureReady();
-  return durableEnabled ? 'database' : 'memory';
+  return store.ready();
 }
 
 /** Test seam: the memory store only. Never touches Postgres. */

@@ -4,7 +4,13 @@ const { supabase, hasServiceKey } = require('./supabase');
 const logger = require('./logger');
 
 const connectionString = (process.env.DATABASE_URL || '').trim();
-const pgPool = connectionString ? new Pool({ connectionString }) : null;
+// Without a limit a request waits for an unreachable database until Vercel cuts
+// it off at 30s, and the user is told nothing. A refused request makes at most
+// two attempts (its own and the audit event's), so both fit.
+const pgPool = connectionString ? new Pool({ connectionString, connectionTimeoutMillis: 10_000 }) : null;
+// An idle connection that the database drops emits 'error' on the pool;
+// unhandled, that ends the process. The next query opens a new one.
+if (pgPool) pgPool.on('error', (err) => logger.warn({ err: err.message }, 'idle postgres connection lost'));
 
 function isSqlStatement(value) {
   return /^\s*(select|insert|update|delete|with|create|alter|drop|truncate)\b/i.test(value);
