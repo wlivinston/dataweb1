@@ -116,6 +116,14 @@ uploading or a short read, caps rows per query, caches models per dataset versio
 translate DAX to SQL (`docs/server-side-compute-decision.md`); pushdown may only ever
 select rows, never decide a value.
 
+### Saved means in the database
+
+Datasets, tax documents and the audit trail choose their storage through `config/durableStore.js`. Memory is only for
+tests and a developer with no Postgres. A database that is configured and cannot be reached is a 503
+`STORAGE_UNAVAILABLE`, and the next request tries again: they used to switch to memory for the life of the process, so an
+upload was reported as saved and lost, and stored datasets looked gone. A deployment on Vercel with no `DATABASE_URL`
+refuses too. New stores must use it. Finance jobs (`modules/jobs`) still fall back to memory.
+
 ### Every table is locked
 
 Supabase serves every `public` table over REST to anyone with the site's public key; one without row security is open
@@ -234,9 +242,7 @@ is a 400. Every route needs **two-factor sign-in** (`req.user.aal === 'aal2'`, e
 same table, encryption and two-factor rule, `kind` `'1099'` (which 1099 it is stays inside the encrypted value). The
 boxes the estimate does not use (`others`) are saved too: without them a reopened form would no longer block a wrong Form
 1040. `backend/modules/tax/form1099Boxes.js` repeats the box lists of `f1099Boxes.ts`; `savedForms1099.test.ts` fails if
-they differ. A saved form counts only for the year it was saved for. **Tax documents never fall back to memory** when a
-database is configured (503 `STORAGE_UNAVAILABLE`): a W-2 held by one server process was reported as saved and then gone.
-`taxDocuments.durable.test.js` needs `DATABASE_URL` (it works in a schema of its own).
+they differ. A saved form counts only for the year it was saved for. `taxDocuments.durable.test.js` needs `DATABASE_URL` (it works in a schema of its own).
 
 **Form 1040 download** (`lib/tax/form1040.ts`, `formPdf.ts`, `components/Form1040Panel.tsx`): the
 IRS's own PDFs (`public/forms/<year>`, untouched) filled in the browser with pdf-lib, flattened,

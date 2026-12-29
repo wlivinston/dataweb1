@@ -564,6 +564,8 @@ paths:
       responses:
         '200':
           description: Events, newest first
+        '503':
+          description: The store could not be reached, nothing was changed (STORAGE_UNAVAILABLE)
   /analytics/query:
     post:
       tags: [analytics]
@@ -621,6 +623,8 @@ paths:
           description: Datasets owned by the caller
         '401':
           description: Not authenticated
+        '503':
+          description: The store could not be reached, nothing was changed (STORAGE_UNAVAILABLE)
     post:
       tags: [datasets]
       summary: Start a dataset, declaring its columns
@@ -664,6 +668,8 @@ paths:
           description: Not authenticated
         '422':
           description: Invalid request
+        '503':
+          description: The store could not be reached, nothing was changed (STORAGE_UNAVAILABLE)
   /datasets/limits:
     get:
       tags: [datasets]
@@ -693,6 +699,8 @@ paths:
           description: Dataset header
         '404':
           description: No such dataset, or not owned by the caller
+        '503':
+          description: The store could not be reached, nothing was changed (STORAGE_UNAVAILABLE)
     delete:
       tags: [datasets]
       summary: Delete a dataset and its rows
@@ -709,6 +717,8 @@ paths:
           description: Deleted
         '404':
           description: No such dataset, or not owned by the caller
+        '503':
+          description: The store could not be reached, nothing was changed (STORAGE_UNAVAILABLE)
   /datasets/{id}/rows:
     get:
       tags: [datasets]
@@ -740,6 +750,8 @@ paths:
           description: A page of rows, with meta saying whether more remain
         '409':
           description: The dataset is still building
+        '503':
+          description: The store could not be reached, nothing was changed (STORAGE_UNAVAILABLE)
     post:
       tags: [datasets]
       summary: Append a batch of rows to a building dataset
@@ -778,6 +790,8 @@ paths:
           description: Batch larger than the transport can carry
         '422':
           description: Invalid request, or a column that was never declared
+        '503':
+          description: The store could not be reached, nothing was changed (STORAGE_UNAVAILABLE)
   /datasets/{id}/complete:
     post:
       tags: [datasets]
@@ -810,6 +824,8 @@ paths:
           description: Dataset is ready to read
         '409':
           description: Stored row count does not match the declared count
+        '503':
+          description: The store could not be reached, nothing was changed (STORAGE_UNAVAILABLE)
   /notifications/vapid-public-key:
     get:
       tags: [notifications]
