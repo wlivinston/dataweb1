@@ -5,8 +5,9 @@ import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { incomeTaxCents, type TaxInput, type W2 } from '../tax/federalEstimate'
 import { FEDERAL_YEARS } from '../tax/federalTables'
 import { type EicAnswers } from '../tax/earnedIncomeCredit'
-import { buildReturn, emptyFilingDetails, routingValid, ssnProblem, type DependentDetails, type FilingDetails, type FormId } from '../tax/form1040'
+import { buildReturn, emptyFilingDetails, printedAmount, routingValid, ssnProblem, type DependentDetails, type FilingDetails, type FormId } from '../tax/form1040'
 import { type DividendStatement, type InterestStatement } from '../tax/investmentIncome'
+import type { CapitalInput, Sale } from '../tax/stockSales'
 import { type TipsOvertimeAnswers } from '../tax/tipsOvertime'
 import { fillReturn } from '../tax/formPdf'
 import formFields from '../tax/formFields.json'
@@ -70,6 +71,42 @@ describe('the field map matches the official forms', () => {
         expect(label?.str).toBe(`${line}${'abcde'[n - 1]}`)
       }
     }
+    // Schedule D: rows and columns of Parts I and II, and the lines with printed parentheses.
+    if (id === 'f1040sd') {
+      for (const rows of [['1a', '1b', '2', '3'], ['8a', '8b', '9', '10']]) {
+        for (const row of rows) {
+          const cells = ['d', 'e', 'g', 'h'].map(column => boxes.get(text[row + column])!)
+          expect(new Set(cells.map(b => `${b.page} ${b.rect[1]}`)).size).toBe(1)
+          const label = words.filter(w => w.page === 1 && w.x < 60 && w.y >= cells[0].rect[1] - 2 && w.y < cells[0].rect[1] + 60 && /^\d+[ab]?$/.test(w.str)).sort((a, b) => a.y - b.y)[0]
+          expect(label?.str).toBe(row)
+          expect(cells.map(b => b.rect[0])).toEqual([288, 360, 432, 504].map(x => expect.closeTo(x, 0)))
+        }
+      }
+      for (const line of ['6', '14', '21']) {
+        const box = boxes.get(text[line])!
+        const near = words.filter(w => w.page === box.page && w.x > 470 && w.right <= box.rect[0] + 3 && Math.abs(w.y - box.rect[1]) < 7 && /\d/.test(w.str)).map(w => w.str.replace(/\D/g, ''))
+        expect(near).toEqual([line])
+      }
+    }
+    // Form 8949: each box's letter, and eleven rows of eight columns on each page.
+    if (id === 'f8949') {
+      for (const letter of 'ABCDEF') {
+        const box = boxes.get((map.checks as Record<string, string>)[`box${letter}`])!
+        const beside = words.filter(w => w.page === box.page && w.x > box.rect[2] - 2 && Math.abs(w.y - box.rect[1]) < 5).sort((a, b) => a.x - b.x).map(w => w.str).join('')
+        expect(beside.startsWith(`(${letter})`) ? letter : beside).toBe(letter)
+      }
+      for (const page of [1, 2]) {
+        const ys: number[] = []
+        for (let row = 1; row <= 11; row++) {
+          const cells = [...'abcdefgh'].map(column => boxes.get(text[`p${page}r${row}${column}`])!)
+          expect(new Set(cells.map(b => `${b.page} ${b.rect[1]}`))).toEqual(new Set([`${page} ${cells[0].rect[1]}`]))
+          expect(cells.map(b => b.rect[0])).toEqual(cells.map(b => b.rect[0]).sort((a, b) => a - b))
+          ys.push(cells[0].rect[1])
+        }
+        expect(ys).toEqual([...ys].sort((a, b) => b - a))
+        for (const column of 'degh') expect(boxes.get(text[`p${page}total${column}`])!.rect[0]).toBe(boxes.get(text[`p${page}r1${column}`])!.rect[0])
+      }
+    }
     for (const [line, name] of Object.entries(map.lines as Record<string, string>)) {
       const box = boxes.get(name)!
       const beside = words
@@ -122,6 +159,23 @@ const formOf = (r: ReturnType<typeof built>, id: FormId) => r.forms.find(f => f.
 
 const int = (payer: string, interest: number, over: Partial<InterestStatement> = {}): InterestStatement => ({ payer, interest, treasury: 0, federalWithheld: 0, taxExempt: 0, ...over })
 const div = (payer: string, ordinary: number, qualified: number, over: Partial<DividendStatement> = {}): DividendStatement => ({ payer, ordinary, qualified, capitalGain: 0, federalWithheld: 0, exemptInterest: 0, ...over })
+
+const sale = (over: Partial<Sale>): Sale => ({
+  kind: 'sale', description: '10 sh. XYZ', term: 'short', reporting: 'basis', acquired: '2025-01-15', sold: '2025-06-20',
+  proceeds: 0, cost: 0, correctCost: null, washLoss: 0, federalWithheld: 0, ...over,
+})
+const capital = (sales: Sale[], over: Partial<CapitalInput> = {}): CapitalInput => ({ sales, carryover: { short: 0, long: 0 }, special: 'no', otherWash: 'no', ...over })
+/** Every kind of line: each box, a wash sale, a corrected cost, a broker's total, thirteen sales in one box. */
+const EVERY_SALE = capital([
+  sale({ kind: 'total', description: 'Fidelity', acquired: '', sold: '', proceeds: 10_000, cost: 9_000 }),
+  sale({ kind: 'total', description: 'Fidelity', acquired: '', sold: '', term: 'long', proceeds: 20_000, cost: 12_000 }),
+  sale({ kind: 'total', description: 'Schwab', acquired: '', sold: '', proceeds: 5_000, cost: 5_900, washLoss: 300 }),
+  sale({ description: '40 sh. ACME', term: 'long', acquired: '2020-03-01', proceeds: 10_000, cost: 1_000, correctCost: 9_500 }),
+  sale({ description: 'GOVT NOTE', reporting: 'noBasis', acquired: 'VARIOUS', proceeds: 700, cost: 900, correctCost: 800 }),
+  sale({ description: 'Private Co.', reporting: 'none', proceeds: 1_200, cost: 1_000 }),
+  ...Array.from({ length: 13 }, (_, i) => sale({ description: `Old fund ${i + 1}`, term: 'long', reporting: 'noBasis', acquired: '2010-05-05', proceeds: 100 * (i + 1), cost: 50 })),
+  sale({ description: '5 sh. HEIR', term: 'long', reporting: 'none', acquired: 'INHERITED', proceeds: 3_000, cost: 2_500 }),
+], { carryover: { short: 150, long: 250 } })
 
 const CLAIM: TipsOvertimeAnswers = { validSsn: 'yes', listedOccupation: 'yes', voluntary: 'yes', allReported: 'yes', flsa: 'yes' }
 /** A W-2 with tips and overtime, as the 2026 form needs it. */
@@ -344,6 +398,69 @@ describe('whole returns, worked by hand', () => {
     expect((formFields as unknown as Record<string, Record<string, { lines: Record<string, string> }>>)[year][id].lines[line]).toBeTruthy()
   })
 
+  // 2025 single, wages 60,000, withheld 6,000. Broker totals, cost reported, nothing to correct:
+  //   short 10,000 - 9,000 = 1,000 (line 1a); long 20,000 - 12,000 = 8,000 (line 8a). No Form 8949.
+  //   Taxable 53,250. Ordinary 45,250: row midpoint 45,275 -> 1,192.50 + 12% x 33,350 = 5,194.50 -> 5,195
+  //   48,350 - 45,250 = 3,100 at 0%; 4,900 at 15% = 735. Tax 5,930; refund 70. 2026 has the same lines.
+  it('stock sales with nothing to correct go straight on Schedule D, in both years', () => {
+    const sales = capital([sale({ kind: 'total', description: 'Fidelity', acquired: '', sold: '', proceeds: 10_000, cost: 9_000 }), sale({ kind: 'total', description: 'Fidelity', acquired: '', sold: '', term: 'long', proceeds: 20_000, cost: 12_000 })])
+    const r = built(input({ w2s: [w2(60_000, 6_000)], capital: sales }), details())
+    expect(r.forms.map(f => f.id)).toEqual(['f1040', 'f1040sd'])
+    expect(formOf(r, 'f1040')!.lines).toMatchObject({ '7a': 9_000, '9': 69_000, '15': 53_250, '16': 5_930, '34': 70 })
+    expect(formOf(r, 'f1040')!.checks).not.toContain('noScheduleD')
+    expect(formOf(r, 'f1040sd')).toMatchObject({ lines: { '7': 1_000, '15': 8_000, '16': 9_000 }, checks: ['qofNo', 'gainsYes', 'ordinaryYes'] })
+    expect(formOf(r, 'f1040sd')!.text).toMatchObject({ '1ad': '10,000', '1ae': '9,000', '1ah': '1,000', '8ad': '20,000', '8ae': '12,000', '8ah': '8,000' })
+    expect(r.attach).toEqual([])
+    expect(built(input({ year: 2026, w2s: [w2(60_000, 6_000)], capital: sales }), details()).forms.map(f => f.id)).toEqual(['f1040', 'f1040sd'])
+  })
+
+  // A loss: short 1,000 - 6,000 = -5,000 and long 1,000 - 3,000 = -2,000, so -7,000; 3,000 is used.
+  //   AGI 57,000; taxable 41,250; row midpoint 41,275 -> 1,192.50 + 12% x 29,350 = 4,714.50 -> 4,715
+  //   Carryover: line 8 = 5,000 - 3,000 = 2,000; line 13 = 2,000.
+  it('a loss: Schedule D line 21, a negative line 7a, and what carries over', () => {
+    const r = built(input({ w2s: [w2(60_000, 6_000)], capital: capital([sale({ proceeds: 1_000, cost: 6_000 }), sale({ term: 'long', acquired: '2020-01-15', proceeds: 1_000, cost: 3_000 })]) }), details())
+    expect(formOf(r, 'f1040')!.lines).toMatchObject({ '7a': -3_000, '9': 57_000, '15': 41_250, '16': 4_715 })
+    expect(formOf(r, 'f1040sd')).toMatchObject({ lines: { '7': -5_000, '15': -2_000, '16': -7_000 }, checks: ['qofNo', 'qualifiedNo'] })
+    expect(formOf(r, 'f1040sd')!.text).toMatchObject({ '1ah': '(5,000)', '21': '3,000' })
+    expect(r.attach.join()).toContain('$2,000 short-term and $2,000 long-term')
+  })
+
+  // EVERY_SALE, by hand:
+  //   1a: 1,000. 1b (box A): 5,000 - 5,900 + 300 = -600. 2 (B): 700 - 800 = -100. 3 (C): 200. 6: 150.
+  //     line 7 = 1,000 - 600 - 100 + 200 - 150 = 350
+  //   8a: 8,000. 8b (D): 10,000 - 1,000 - 8,500 = 500. 9 (E): 100 x (1 + ... + 13) - 13 x 50 = 9,100 - 650 = 8,450.
+  //   10 (F): 500. 13: 40 of distributions. 14: 250. line 15 = 8,000 + 500 + 8,450 + 500 + 40 - 250 = 17,240
+  it('Form 8949: a page for each box, eleven sales to a page, codes and totals', () => {
+    const r = built(input({ w2s: [w2(60_000, 6_000)], dividends: [div('Fund', 0, 0, { capitalGain: 40 })], capital: EVERY_SALE }), details())
+    const sd = formOf(r, 'f1040sd')!
+    expect(sd.lines).toEqual({ '7': 350, '13': 40, '15': 17_240, '16': 17_590 })
+    expect(sd.text).toMatchObject({ '1bg': '300', '1bh': '(600)', '2e': '800', '2h': '(100)', '3h': '200', '6': '150', '8be': '1,000', '8bg': '(8,500)', '8bh': '500', '9d': '9,100', '9e': '650', '9h': '8,450', '10h': '500', '14': '250' })
+    const pages = r.forms.filter(f => f.id === 'f8949')
+    expect(pages.map(f => [f.checks, f.pages])).toEqual([[['boxA', 'boxD'], [1, 2]], [['boxB', 'boxE'], [1, 2]], [['boxC', 'boxE'], [1, 2]], [['boxF'], [2]]])
+    expect(pages[0].text).toMatchObject({ p1r1a: 'Schwab, see attached statement', p1r1f: 'MW', p1r1g: '300', p1r1h: '(600)', p2r1a: '40 sh. ACME', p2r1b: '03/01/2020', p2r1c: '06/20/2025', p2r1f: 'B', p2r1g: '(8,500)', p2totalh: '500' })
+    expect(pages[0].text.p1r1b).toBeUndefined()
+    // The IRS never had this cost: the right one is entered, with code B and -0-.
+    expect(pages[1].text).toMatchObject({ p1r1b: 'VARIOUS', p1r1e: '800', p1r1f: 'B', p1r1g: '0', p2r11a: 'Old fund 11', p2totald: '6,600', p2totalh: '6,050' })
+    expect(pages[2].text).toMatchObject({ p2r1a: 'Old fund 12', p2r2a: 'Old fund 13', p2totald: '2,500', p2totalh: '2,400' })
+    expect(pages[2].text.p2r3a).toBeUndefined()
+    expect(pages[3].text).toMatchObject({ p2r1b: 'INHERITED', p2r1h: '500' })
+    expect(r.attach.join()).toMatch(/1099-B from Schwab .*inherited/)
+  })
+
+  // Each row is rounded and the rounded rows are added: 100.50 - 50.40 -> 101 - 50 = 51, twice = 102 (the cents give 100.20).
+  it('the rounded rows of Form 8949 add up to Schedule D and the 1040', () => {
+    const r = built(input({ w2s: [w2(60_000, 6_000)], capital: capital([1, 2].map(() => sale({ reporting: 'noBasis', proceeds: 100.5, cost: 50.4 }))) }), details())
+    expect(formOf(r, 'f8949')!.text).toMatchObject({ p1r1h: '51', p1r2h: '51', p1totald: '202', p1totale: '100', p1totalh: '102' })
+    expect(formOf(r, 'f1040sd')!.text['2h']).toBe('102')
+    expect(formOf(r, 'f1040')!.lines['7a']).toBe(102)
+  })
+
+  // 2025 single, wages 210,000, interest 9,000, a net loss: 9,000 - 3,000 = 6,000 is less than the 16,000 over -> 228.
+  it('Form 8960 counts a capital loss', () => {
+    const r = built(input({ w2s: [w2(210_000, 50_000)], interest: [int('Bank', 9_000)], capital: capital([sale({ proceeds: 0, cost: 9_000 })]) }), details())
+    expect(formOf(r, 'f8960')!.lines).toMatchObject({ '1': 9_000, '5a': -3_000, '5d': -3_000, '8': 6_000, '12': 6_000, '13': 216_000, '15': 16_000, '16': 6_000, '17': 228 })
+  })
+
   it('the arithmetic printed on the 1040 always adds up', () => {
     for (let wages = 1_000.37; wages < 420_000; wages += 7_313.41) {
       for (const year of [2025, 2026]) {
@@ -396,6 +513,11 @@ describe('the filled PDF', () => {
     ['2026 investment income, every row of Schedule B', FULL(2026), details({ foreignAccount: 'yes', fbarRequired: 'no' }), ['f1040', 'f1040s2', 'f1040sb', 'f8959', 'f8960']],
     ['2025 tips, overtime and age, over the income limit', input({ taxpayer: { age65OrOlder: true, blind: false }, w2s: [job(1, 80_500, 14_000, 6_000), job(2, 80_500, 14_000, 0)], tipsOvertime: CLAIM }), details(), ['f1040', 'f1040s1a']],
     ['2026 tips and overtime, every employer row', input({ year: 2026, w2s: [1, 2, 3, 4, 5].map(n => job(n, 31_500, 1_111 * n, 222 * n)), tipsOvertime: CLAIM }), details(), ['f1040', 'f1040s1a']],
+    ['2025 stock sales, every line and box', input({ w2s: [w2(60_000, 6_000)], dividends: [div('Fund', 10, 5, { capitalGain: 40 })], capital: EVERY_SALE }), details(), ['f1040', 'f1040sd', 'f8949', 'f8949', 'f8949', 'f8949']],
+    ['2025 a loss larger than all income', input({ w2s: [w2(1_000, 0)], qualifyingChildren: 1, filingStatus: 'head_of_household', eic: eic(1), capital: capital([sale({ proceeds: 1, cost: 9_000 })]) }), details({ dependents: [child(1)] }), ['f1040', 'f1040sd', 'f1040sei', 'f1040s8']],
+    ...[2025, 2026].map((year): [string, TaxInput, FilingDetails, FormId[]] => [`${year} age 65 with a loss larger than all income`,
+      input({ year, w2s: [w2(1_000, 0)], taxpayer: { age65OrOlder: true, blind: false }, eic: { ...eic(0), age25to64: 'no' }, capital: capital([sale({ sold: `${year}-06-20`, proceeds: 1, cost: 9_000 })]) }), details(), ['f1040', 'f1040s1a', 'f1040sd']]),
+    ['2026 stock sales', input({ year: 2026, w2s: [w2(60_000, 6_000)], capital: capital([sale({ sold: '2026-02-02', proceeds: 900, cost: 1_000 })], { carryover: { short: 10, long: 20 } }) }), details(), ['f1040', 'f1040sd']],
     ['2025 no foreign account', input({ w2s: [w2(60_000, 6_000)], interest: [int('Bank', 2_000)] }), details(), ['f1040', 'f1040sb']],
   ])('%s: on every form, each value is inside its own box and unused boxes are empty', async (_, i, d, ids) => {
     const r = built(i, d)
@@ -405,12 +527,18 @@ describe('the filled PDF', () => {
     let first = 1
     for (const form of r.forms) {
       const blank = await open(official(r.year, form.id))
-      const inside = await printedIn(words, blank, first)
-      first += blank.numPages
+      // Left-out pages move the ones that follow up.
+      const pages = form.pages ?? Array.from({ length: blank.numPages }, (_, i) => i + 1)
+      const inside = new Map<string, string | undefined>()
+      for (const [i, page] of pages.entries()) {
+        const all = await printedIn(words, blank, first + i - (page - 1))
+        for (const a of await (await blank.getPage(page)).getAnnotations()) if (a.fieldName) inside.set(a.fieldName, all.get(a.fieldName))
+      }
+      first += pages.length
       const map = (formFields as unknown as Record<string, Record<string, Record<'lines' | 'text' | 'checks', Record<string, string>>>>)[r.year][form.id]
       const wrong: unknown[] = []
-      const check = (key: string, name: string, expected: string) => { if (inside.get(name) !== expected) wrong.push([form.id, key, inside.get(name), expected]) }
-      for (const [line, name] of Object.entries(map.lines)) check(line, name, form.lines[line] === undefined ? '' : form.lines[line].toLocaleString('en-US'))
+      const check = (key: string, name: string, expected: string) => { if (form.pages && !inside.has(name)) { if (expected) wrong.push([form.id, key, 'on a page left out']) } else if (inside.get(name) !== expected) wrong.push([form.id, key, inside.get(name), expected]) }
+      for (const [line, name] of Object.entries(map.lines)) check(line, name, form.lines[line] === undefined ? '' : printedAmount(form.lines[line]))
       for (const [key, name] of Object.entries(map.text)) check(key, name, (form.text[key] ?? '').replace(/\s/g, ''))
       for (const [key, name] of Object.entries(map.checks)) check(key, name, form.checks.includes(key) ? 'X' : '')
       expect(wrong).toEqual([])
@@ -446,12 +574,17 @@ describe('what it refuses, with the reason', () => {
     ['an FBAR with no country', ONE, details({ foreignAccount: 'yes', fbarRequired: 'yes' }), 'country or countries'],
     ['more countries than fit', ONE, details({ foreignAccount: 'yes', fbarRequired: 'yes', foreignCountries: 'Ghana, Nigeria, Kenya, South Africa, United Kingdom' }), 'too long'],
     ['other 1099 boxes not answered', EARNER, details({ otherBoxes: '' }), 'does not cover'],
-    ['other 1099 boxes with amounts', EARNER, details({ otherBoxes: 'yes' }), 'Schedule D'],
+    ['other 1099 boxes with amounts', EARNER, details({ otherBoxes: 'yes' }), 'Form 6251'],
     ['a payer with no name on Schedule B', input({ w2s: [w2(60_000, 6_000)], interest: [int(' ', 1_600)] }), details(), 'payer'],
     ['too many payers', input({ w2s: [w2(60_000, 6_000)], interest: Array.from({ length: 15 }, () => int('Bank', 200)) }), details(), 'has room for 14'],
     ['shares not held long enough', input({ w2s: [w2(60_000, 6_000)], dividends: [div('Fund', 100, 100)] }), details({ confirmations: { onlyW2Income: true, spouseNotItemizing: true, heldShares: false } }), 'long enough'],
     ['the parents\' rate not answered', EARNER, details({ underParentsRate: '' }), 'age and support'],
     ['the parents\' rate applying', EARNER, details({ underParentsRate: 'yes' }), 'Form 8615'],
+    ['2026 sales that need Form 8949 (not final)', input({ year: 2026, w2s: [w2(60_000, 6_000)], capital: capital([sale({ sold: '2026-06-20', reporting: 'noBasis', proceeds: 5, cost: 1 })]) }), details(), 'has not published the 2026 form'],
+    ['a listed sale with no dates', input({ w2s: [w2(60_000, 6_000)], capital: capital([sale({ reporting: 'noBasis', acquired: '', proceeds: 5, cost: 1 })]) }), details(), 'when it was bought and sold'],
+    ['a listed sale with no description', input({ w2s: [w2(60_000, 6_000)], capital: capital([sale({ reporting: 'none', description: ' ', proceeds: 5, cost: 1 })]) }), details(), 'Describe each sale'],
+    ['a description that does not fit', input({ w2s: [w2(60_000, 6_000)], capital: capital([sale({ kind: 'total', reporting: 'noBasis', description: 'A very long broker name', proceeds: 5, cost: 1 })]) }), details(), 'too long for Form 8949'],
+    ['a profit large enough for a parent\'s rate', input({ w2s: [w2(60_000, 6_000)], capital: capital([sale({ proceeds: 2_701, cost: 0 })]) }), details({ underParentsRate: '' }), 'age and support'],
     ['tips with the questions unanswered', input({ w2s: [job(1, 60_000, 5_000, 0)] }), details(), 'questions about your tips'],
     ['overtime with the questions unanswered', input({ w2s: [job(1, 60_000, 0, 5_000)] }), details(), 'questions about your overtime'],
     ['2026 tips with no employer name', input({ year: 2026, w2s: [{ ...job(1, 60_000, 5_000, 0), employer: '' }], tipsOvertime: CLAIM }), details(), 'employer\'s name'],

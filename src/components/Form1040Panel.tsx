@@ -84,9 +84,10 @@ const Form1040Panel: React.FC<{ input: TaxInput; blockingBox?: boolean }> = ({ i
       claimsEic: { any: (detail?.eic ?? 0) > 0, withChildren: (detail?.eic ?? 0) > 0 && (detail?.eicChildren ?? 0) > 0 },
       qualified: (detail?.qualifiedDividends ?? 0) > 0,
       claimsPay: Boolean(detail?.tips || detail?.overtime),
-      investment: detail ? detail.interest + detail.dividends + detail.capitalGains : 0,
+      investment: detail?.investmentIncome ?? 0,
     }
   }, [input])
+  const hasSales = (input.capital?.sales.length ?? 0) > 0
   const has1099s = (input.interest?.length ?? 0) + (input.dividends?.length ?? 0) > 0
 
   const result = useMemo(() => buildReturn(input, { ...details, dependents, ...(blockingBox && { otherBoxes: 'yes' as const }) }), [input, details, dependents, blockingBox])
@@ -115,7 +116,7 @@ const Form1040Panel: React.FC<{ input: TaxInput; blockingBox?: boolean }> = ({ i
       link.download = `Form-1040-${result.year}.pdf`
       link.click()
       setTimeout(() => URL.revokeObjectURL(url), 60_000)
-      setDone(result.forms.map(f => f.title).join(', '))
+      setDone([...new Set(result.forms.map(f => f.title))].join(', '))
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'The form could not be made. Try again.')
     } finally {
@@ -265,7 +266,7 @@ const Form1040Panel: React.FC<{ input: TaxInput; blockingBox?: boolean }> = ({ i
             <fieldset className="space-y-2">
               <legend className="text-sm font-medium">Please confirm</legend>
               <Tick checked={details.confirmations.onlyW2Income} onChange={v => confirm('onlyW2Income', v)}>
-                The W-2s, interest and dividends entered above are all the income I{joint ? ' and my spouse' : ''} had in {input.year}, and all of it was mine{joint ? ' or theirs' : ''}. I sold no stock or property, had no self-employment or other income, made no estimated tax payments, and am taking the standard deduction.
+                The W-2s, interest{hasSales ? ', dividends and stock sales' : ' and dividends'} entered above are all the income I{joint ? ' and my spouse' : ''} had in {input.year}, and all of it was mine{joint ? ' or theirs' : ''}. {hasSales ? 'I sold nothing else' : 'I sold no stock or property'}, had no self-employment or other income, made no estimated tax payments, and am taking the standard deduction.
               </Tick>
               {qualified && (
                 <Tick checked={details.confirmations.heldShares} onChange={v => confirm('heldShares', v)}>
@@ -289,11 +290,12 @@ const Form1040Panel: React.FC<{ input: TaxInput; blockingBox?: boolean }> = ({ i
               <div role="status" className="rounded-md border border-green-300 bg-green-50 p-3 text-sm text-green-900 space-y-1" data-testid="form-done">
                 <p className="font-medium">Downloaded: {done}. The file contains your Social Security number, so keep it somewhere safe.</p>
                 <ol className="list-decimal pl-5 space-y-0.5">
-                  <li>Check every line against your W-2s{has1099s ? ' and 1099s' : ''}. You are responsible for what you sign.</li>
+                  <li>Check every line against your W-2s{has1099s || hasSales ? ' and 1099s' : ''}. You are responsible for what you sign.</li>
                   <li>Print it, and sign and date page 2{joint ? ' (both of you)' : ''}. Unsigned returns are sent back.</li>
                   {claimsEic.any && <li>Refunds with the earned income credit are not sent before mid-February.</li>}
                   {claimsPay && <li>Keep the records behind your tips and overtime amounts, such as pay stubs and tip reports. You do not mail them.</li>}
                   <li>Attach a copy of each W-2 to the front.</li>
+                  {result.ok && result.attach.map(text => <li key={text}>{text}</li>)}
                   <li>Mail it to the address for your state at <a className="underline" href="https://www.irs.gov/filing/where-to-file-paper-tax-returns-with-or-without-a-payment" target="_blank" rel="noreferrer">irs.gov (where to file)</a>. If you owe, you can pay at <a className="underline" href="https://www.irs.gov/payments" target="_blank" rel="noreferrer">irs.gov/payments</a>.</li>
                 </ol>
               </div>

@@ -14,9 +14,10 @@ import { estimateFederalTax, type EstimateDetail, type TaxInput } from './federa
 import { FEDERAL_YEARS } from './federalTables';
 import { KIDDIE_TAX_LIMIT, SCHEDULE_B_LIMIT } from './investmentIncome';
 import { einOf, shownOnW2, type ClaimLines } from './tipsOvertime';
+import { type Amounts, type Box, type Row8949, type Sale, type Term } from './stockSales';
 import formFields from './formFields.json';
 
-export type FormId = 'f1040' | 'f1040s1a' | 'f1040s2' | 'f1040s3' | 'f1040sb' | 'f1040sei' | 'f1040s8' | 'f8959' | 'f8960';
+export type FormId = 'f1040' | 'f1040s1a' | 'f1040s2' | 'f1040s3' | 'f1040sb' | 'f1040sd' | 'f8949' | 'f1040sei' | 'f1040s8' | 'f8959' | 'f8960';
 
 export interface PersonDetails {
   firstName: string;
@@ -96,10 +97,12 @@ export interface FilledForm {
   lines: Record<string, number>;
   text: Record<string, string>;
   checks: string[];
+  /** The pages to include, from 1; all when left out. Form 8949 is a page per box. */
+  pages?: number[];
 }
 
 export type BuiltReturn =
-  | { ok: true; year: number; forms: FilledForm[]; refundOrOwed: number }
+  | { ok: true; year: number; forms: FilledForm[]; refundOrOwed: number; attach: string[] }
   | { ok: false; problems: string[] };
 
 export const digitsOf = (value: string): string => value.replace(/\D/g, '');
@@ -143,11 +146,25 @@ const DIVIDEND_ROWS = 15;
 /** Rows printed on the 2026 Schedule 1-A, lines 4 and 16. */
 const EMPLOYER_ROWS = 5;
 
+/** Rows printed on each page of Form 8949. */
+const SALE_ROWS = 11;
+/** What fits in Form 8949 column (a), over two lines. */
+const DESCRIPTION_LENGTH = 40;
+const STATEMENT = ', see attached statement';
+
+/** Whole dollars; a negative amount goes in parentheses, as the IRS prints it. */
+export const printedAmount = (amount: number): string =>
+  amount < 0 ? `(${(-amount).toLocaleString('en-US')})` : amount.toLocaleString('en-US');
+
+const printedDate = (iso: string) => iso.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$2/$3/$1');
+
 const payersOf = (input: TaxInput) => ({
   interest: (input.interest ?? []).map(f => ({ payer: f.payer.trim(), amount: f.interest + f.treasury })).filter(f => f.amount > 0),
   dividends: (input.dividends ?? []).map(f => ({ payer: f.payer.trim(), amount: f.ordinary })).filter(f => f.amount > 0),
 });
 const totalOf = (rows: Array<{ amount: number }>) => Math.round(rows.reduce((sum, row) => sum + row.amount * 100, 0)) / 100;
+
+const describe = (sale: Sale) => `${sale.description.trim()}${sale.kind === 'total' ? STATEMENT : ''}`;
 
 export function buildReturn(input: TaxInput, details: FilingDetails): BuiltReturn {
   const problems: string[] = [];
@@ -224,10 +241,23 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   }
   if ((input.interest ?? []).length + (input.dividends ?? []).length > 0) {
     if (details.otherBoxes === '') problems.push('Say whether your 1099s have amounts in the boxes this page does not cover.');
-    if (details.otherBoxes === 'yes') problems.push('Your 1099s have amounts in boxes that need forms not covered here, such as Schedule D or Form 6251.');
+    if (details.otherBoxes === 'yes') problems.push('Your 1099s have amounts in boxes that need forms not covered here, such as Form 6251 or the 28% rate worksheet.');
   }
   if (d.qualifiedDividends > 0 && !details.confirmations.heldShares) problems.push('Confirm that you held the shares long enough for the dividends to be qualified.');
-  if (!joint && d.interest + d.dividends + d.capitalGains > KIDDIE_TAX_LIMIT) {
+  // --- Stock sales ------------------------------------------------------------
+  const listedSales = d.scheduleD?.rows ?? [];
+  if (listedSales.length > 0 && !('f8949' in (maps as object))) {
+    problems.push(`Some of your sales have to be listed on Form 8949, and the IRS has not published the ${year} form in final form yet. Sales whose cost the broker reported, with nothing to correct, do not need it.`);
+  }
+  listedSales.forEach(({ sale }) => {
+    const name = sale.description.trim() || 'A sale';
+    const label = describe(sale);
+    if (!sale.description.trim()) problems.push(sale.kind === 'total' ? 'Enter the broker\'s name for each total. Form 8949 lists it.' : 'Describe each sale, such as "100 sh. XYZ Co.". Form 8949 lists them.');
+    if (label.length > DESCRIPTION_LENGTH) problems.push(`${name}: too long for Form 8949. Shorten it to ${DESCRIPTION_LENGTH - (label.length - sale.description.trim().length)} characters.`);
+    if (sale.kind === 'sale' && (!sale.acquired || !sale.sold)) problems.push(`${name}: enter when it was bought and sold. Form 8949 lists both dates.`);
+  });
+
+  if (!joint && d.investmentIncome > KIDDIE_TAX_LIMIT) {
     if (details.underParentsRate === '') problems.push('Answer the question about your age and support.');
     if (details.underParentsRate === 'yes') problems.push('Your investment income may be taxed at your parents\' rate, which needs Form 8615. It is not covered here.');
   }
@@ -310,7 +340,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   const everything = [
     details.you, ...(joint || separate ? [details.spouse] : []), ...details.dependents,
   ].flatMap(p => [p.firstName, p.lastName, 'occupation' in p ? p.occupation : p.relationship]);
-  everything.push(details.foreignCountries, ...payers.interest.map(f => f.payer), ...payers.dividends.map(f => f.payer), ...[...tipJobs, ...overtimeJobs].map(w => w.employer ?? ''));
+  everything.push(details.foreignCountries, ...payers.interest.map(f => f.payer), ...payers.dividends.map(f => f.payer), ...[...tipJobs, ...overtimeJobs].map(w => w.employer ?? ''), ...listedSales.map(r => r.sale.description));
   if (![...everything, details.street, details.apt, details.city, details.qualifyingPersonName].every(printable)) {
     problems.push('Some text uses letters the IRS form cannot print. For names, use the spelling on the Social Security card.');
   }
@@ -342,7 +372,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   if (d.interest > 0) lines['2b'] = d.interest;
   if (d.qualifiedDividends > 0) lines['3a'] = d.qualifiedDividends;
   if (d.dividends > 0) lines['3b'] = d.dividends;
-  if (d.capitalGains > 0) lines['7a'] = d.capitalGains;
+  if (d.scheduleD || d.capitalGains > 0) lines['7a'] = d.capitalGains;
   if (d.withheldOn1099s > 0) lines['25b'] = d.withheldOn1099s;
   if (d.additionalMedicareWithheld > 0) lines['25c'] = d.additionalMedicareWithheld;
   if (d.eic > 0) lines['27a'] = d.eic;
@@ -363,7 +393,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
   if (details.mainHomeInUs) checks.push('usHome');
   if (d.eicTick27c) checks.push('noEic');
   // Capital gain distributions alone do not need Schedule D (line 7a, Exception 1).
-  if (d.capitalGains > 0) checks.push('noScheduleD');
+  if (!d.scheduleD && d.capitalGains > 0) checks.push('noScheduleD');
   if (status === 'head_of_household' && details.marriedLivingApart) checks.push('separated');
   if (joint) {
     text.spouseFirst = details.spouse.firstName.trim();
@@ -444,7 +474,7 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
       const numbers = year >= 2026
         ? ['37', '38', '39', '40', '41', '42a', '42b', '43']
         : ['31', '32', '33', '34', '35', '36a', '36b', '37'];
-      numbers.forEach((line, i) => { if (part[i] > 0) s1a[line] = part[i]; });
+      numbers.forEach((line, i) => { if (part[i] !== 0) s1a[line] = part[i]; });
     }
     forms.push({ id: 'f1040s1a', title: 'Schedule 1-A', lines: s1a, text: s1aText, checks: [] });
   }
@@ -476,6 +506,72 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
     if (d.interest > 0) Object.assign(sbLines, { '2': d.interest, '4': d.interest });
     if (d.dividends > 0) sbLines['6'] = d.dividends;
     forms.push({ id: 'f1040sb', title: 'Schedule B', lines: sbLines, text: sb, checks: sbChecks });
+  }
+  if (d.scheduleD) {
+    const s = d.scheduleD;
+    const sd: Record<string, string> = { ...header };
+    const inDollars = (cents: number) => printedAmount(cents / 100);
+    const row = (line: string, amounts: Amounts | null | undefined, adjusted: boolean) => {
+      if (!amounts) return;
+      sd[`${line}d`] = inDollars(amounts.proceeds);
+      sd[`${line}e`] = inDollars(amounts.cost);
+      if (adjusted && amounts.adjustment !== 0) sd[`${line}g`] = inDollars(amounts.adjustment);
+      sd[`${line}h`] = inDollars(amounts.gain);
+    };
+    row('1a', s.direct.short, false);
+    row('8a', s.direct.long, false);
+    for (const [box, line] of [['A', '1b'], ['B', '2'], ['C', '3'], ['D', '8b'], ['E', '9'], ['F', '10']] as const) row(line, s.totals[box], true);
+    // The parentheses on these lines are printed on the form.
+    if (s.carriedShort > 0) sd['6'] = inDollars(s.carriedShort);
+    if (s.carriedLong > 0) sd['14'] = inDollars(s.carriedLong);
+    const sdLines: Record<string, number> = { '7': s.short / 100, '15': s.long / 100, '16': s.net / 100 };
+    if (s.distributions > 0) sdLines['13'] = s.distributions / 100;
+    const sdChecks = ['qofNo'];
+    const bothGains = s.long > 0 && s.net > 0;
+    if (s.net > 0) sdChecks.push(bothGains ? 'gainsYes' : 'gainsNo');
+    if (bothGains) sdChecks.push('ordinaryYes');
+    else sdChecks.push(d.qualifiedDividends > 0 ? 'qualifiedYes' : 'qualifiedNo');
+    if (s.net < 0) sd['21'] = inDollars(-s.line7a);
+    forms.push({ id: 'f1040sd', title: 'Schedule D', lines: sdLines, text: sd, checks: sdChecks });
+
+    // A page holds one box and eleven sales; each page has its own totals.
+    const pagesFor = (boxes: Box[]) => boxes.flatMap(box => {
+      const all = s.rows.filter(r => r.box === box);
+      return Array.from({ length: Math.ceil(all.length / SALE_ROWS) }, (_, i) => ({ box, rows: all.slice(i * SALE_ROWS, (i + 1) * SALE_ROWS) }));
+    });
+    const sides: Record<Term, Array<{ box: Box; rows: Row8949[] }>> = { short: pagesFor(['A', 'B', 'C']), long: pagesFor(['D', 'E', 'F']) };
+    for (let copy = 0; copy < Math.max(sides.short.length, sides.long.length); copy++) {
+      const text8949: Record<string, string> = {};
+      const checks8949: string[] = [];
+      const pages: number[] = [];
+      for (const [page, side] of [[1, sides.short[copy]], [2, sides.long[copy]]] as const) {
+        if (!side) continue;
+        pages.push(page);
+        text8949[`name${page}`] = header.name;
+        text8949[`ssn${page}`] = header.ssn;
+        checks8949.push(`box${side.box}`);
+        const total: Amounts = { proceeds: 0, cost: 0, adjustment: 0, gain: 0 };
+        side.rows.forEach((r, i) => {
+          const at = `p${page}r${i + 1}`;
+          text8949[`${at}a`] = describe(r.sale);
+          if (r.sale.kind === 'sale') {
+            text8949[`${at}b`] = printedDate(r.sale.acquired);
+            text8949[`${at}c`] = printedDate(r.sale.sold);
+          }
+          text8949[`${at}d`] = inDollars(r.proceeds);
+          text8949[`${at}e`] = inDollars(r.cost);
+          if (r.code) text8949[`${at}f`] = r.code;
+          // Code B with a cost the IRS never had: the right cost is in (e) and (g) is -0-.
+          if (r.adjustment !== 0 || r.code.includes('B')) text8949[`${at}g`] = inDollars(r.adjustment);
+          text8949[`${at}h`] = inDollars(r.gain);
+          for (const key of ['proceeds', 'cost', 'adjustment', 'gain'] as const) total[key] += r[key];
+        });
+        for (const [column, amount] of [['d', total.proceeds], ['e', total.cost], ['g', total.adjustment], ['h', total.gain]] as const) {
+          if (column !== 'g' || amount !== 0) text8949[`p${page}total${column}`] = inDollars(amount);
+        }
+      }
+      forms.push({ id: 'f8949', title: 'Form 8949', lines: {}, text: text8949, checks: checks8949, pages });
+    }
   }
   if (d.eic > 0 && eicChildren.length > 0) {
     const sei: Record<string, string> = { ...header };
@@ -537,15 +633,24 @@ export function buildReturn(input: TaxInput, details: FilingDetails): BuiltRetur
     });
   }
   if (d.netInvestmentTax > 0) {
-    const investment = d.interest + d.dividends + d.capitalGains;
+    const investment = d.interest + d.dividends + d.capitalGains; // A loss counts here.
     const f8960: Record<string, number> = {
       '8': investment, '12': investment, '13': d.agi, '14': d.netInvestmentThreshold, '15': d.overInvestmentThreshold,
       '16': Math.min(investment, d.overInvestmentThreshold), '17': d.netInvestmentTax,
     };
     if (d.interest > 0) f8960['1'] = d.interest;
     if (d.dividends > 0) f8960['2'] = d.dividends;
-    if (d.capitalGains > 0) Object.assign(f8960, { '5a': d.capitalGains, '5d': d.capitalGains });
+    if (d.capitalGains !== 0) Object.assign(f8960, { '5a': d.capitalGains, '5d': d.capitalGains });
     forms.push({ id: 'f8960', title: 'Form 8960', text: header, checks: [], lines: f8960 });
   }
-  return { ok: true, year, forms, refundOrOwed: estimate.refundOrOwed };
+  const attach: string[] = [];
+  const statements = [...new Set(listedSales.filter(r => r.sale.kind === 'total').map(r => r.sale.description.trim()))];
+  if (statements.length > 0) attach.push(`Behind Form 8949, attach the pages of your 1099-B from ${statements.join(' and ')} that list each sale in the totals. Form 8949 refers to them.`);
+  if (listedSales.some(r => r.sale.acquired === 'INHERITED')) attach.push('Attach a short note saying how you worked out the cost of the inherited shares (usually their value on the date of death).');
+  if (d.carryover.short + d.carryover.long > 0) {
+    const left = [['short-term', d.carryover.short], ['long-term', d.carryover.long]] as const;
+    const unused = left.filter(([, amount]) => amount > 0).map(([term, amount]) => `$${amount.toLocaleString('en-US')} ${term}`);
+    attach.push(`Keep this for your ${year + 1} return: unused losses of ${unused.join(' and ')} carry over. You do not mail it.`);
+  }
+  return { ok: true, year, forms, refundOrOwed: estimate.refundOrOwed, attach };
 }

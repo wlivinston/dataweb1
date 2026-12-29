@@ -7,7 +7,7 @@
 
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import formFields from './formFields.json';
-import type { BuiltReturn, FormId } from './form1040';
+import { printedAmount, type BuiltReturn, type FormId } from './form1040';
 
 interface FieldMap {
   lines: Record<string, string>;
@@ -25,6 +25,13 @@ const need = (map: Record<string, string>, key: string, where: string): string =
   return name;
 };
 
+/** The lines where a loss can make the amount negative; anywhere else a negative is a mistake. */
+const MAY_BE_NEGATIVE: Partial<Record<FormId, string[]>> = {
+  f1040: ['7a', '9', '11a', '11b'], f1040sd: ['7', '15', '16'], f1040s8: ['1', '3'], f8960: ['5a', '5d'],
+  // Where each part repeats line 3: 8, 16 and 31 in 2025; 10, 22 and 37 in 2026.
+  f1040s1a: ['1', '3', '8', '10', '16', '22', '31', '37'],
+};
+
 export async function fillReturn(
   built: Extract<BuiltReturn, { ok: true }>,
   loadForm: (year: number, id: FormId) => Promise<Uint8Array | ArrayBuffer>
@@ -37,8 +44,8 @@ export async function fillReturn(
     const fields = doc.getForm();
     const font = await doc.embedFont(StandardFonts.Helvetica);
     for (const [line, amount] of Object.entries(form.lines)) {
-      if (!Number.isInteger(amount) || amount < 0) throw new Error(`${form.title} line ${line} is not a whole amount`);
-      fields.getTextField(need(map.lines, line, form.title)).setText(amount.toLocaleString('en-US'));
+      if (!Number.isInteger(amount) || (amount < 0 && !MAY_BE_NEGATIVE[form.id]?.includes(line))) throw new Error(`${form.title} line ${line} is not a whole amount`);
+      fields.getTextField(need(map.lines, line, form.title)).setText(printedAmount(amount));
     }
     for (const [key, value] of Object.entries(form.text)) {
       if (value === '') continue;
@@ -63,7 +70,7 @@ export async function fillReturn(
       const size = Math.min(box.width, box.height) * 1.1;
       page.drawText('X', { x: box.x + (box.width - bold.widthOfTextAtSize('X', size)) / 2, y: box.y + (box.height - size * 0.72) / 2, size, font: bold });
     }
-    for (const page of await out.copyPages(doc, doc.getPageIndices())) out.addPage(page);
+    for (const page of await out.copyPages(doc, form.pages?.map(n => n - 1) ?? doc.getPageIndices())) out.addPage(page);
   }
   return out.save();
 }
